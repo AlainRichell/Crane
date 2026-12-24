@@ -1,0 +1,2347 @@
+//! Main window: toolbar, connection tree, editor tabs + virtualized grid,
+//! bottom query builder strip and status bar.
+
+use crate::db;
+use crate::secrets;
+use crate::store;
+use crate::theme::{self, bold_font, font, mono, palette};
+use crate::ui::connect_dialog::{ConnectAction, ConnectDialog};
+use crate::ui::connection_dialog::{ConnectionDialog, DialogAction};
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Galley, Layout, Painter, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+use gestor_core::{
+    CellRef, ColumnData, ConnectionConfig, DataSet, DriverKind, Filter, Join, Operator, QuerySpec,
+    SortDir, build_query,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+const GRID_ROW_H: f32 = 24.0;
+const GRID_HEADER_H: f32 = 27.0;
+const GRID_ROWNUM_W: f32 = 46.0;
+const PREVIEW_LIMIT: u32 = 200;
+const CELL_CACHE_CAP: usize = 8192;
+const WIDTH_SAMPLE_ROWS: usize = 200;
+
+enum SidebarAction {
+    New,
+    Select(u64),
+    Edit(u64),
+    Delete(u64),
+    ToggleConn(u64),
+    Connect(u64),
+    Disconnect(u64),
+    ToggleDb(u64, String),
+    OpenTable(u64, String, String),
+}
+
+#[derive(Clone)]
+enum ConnState {
+    Idle,
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+struct ConnTree {
+    databases: Vec<String>,
+    expanded_dbs: HashSet<String>,
+    /// Absent while loading; `Err` keeps the listing error visible under the db.
+    tables: HashMap<String, Result<Vec<db::TableInfo>, String>>,
+}
+
+enum TabState {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Selection {
+    Cells {
+        anchor_row: usize,
+        anchor_col: usize,
+        focus_row: usize,
+        focus_col: usize,
+    },
+    Rows {
+        anchor: usize,
+        focus: usize,
+    },
+}
+
+impl Selection {
+    /// (first_row, last_row, first_col, last_col), inclusive, for cell ranges.
+    fn cell_range(self) -> Option<(usize, usize, usize, usize)> {
+        match self {
+            Selection::Cells {
+                anchor_row,
+                anchor_col,
+                focus_row,
+                focus_col,
+            } => Some((
+                anchor_row.min(focus_row),
+                anchor_row.max(focus_row),
+                anchor_col.min(focus_col),
+                anchor_col.max(focus_col),
+            )),
+            Selection::Rows { .. } => None,
+        }
+    }
+
+    fn row_range(self) -> (usize, usize) {
+        match self {
+            Selection::Cells {
+                anchor_row,
+                focus_row,
+                ..
+            } => (anchor_row.min(focus_row), anchor_row.max(focus_row)),
+            Selection::Rows { anchor, focus } => (anchor.min(focus), anchor.max(focus)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FilterDraft {
+    column: Option<String>,
+    operator: Operator,
+    value: String,
+    join: Join,
+}
+
+struct BuilderState {
+    filters: Vec<FilterDraft>,
+    order_column: Option<String>,
+    order_dir: SortDir,
+    limit: String,
+    show_sql: bool,
+    error: Option<String>,
+}
+
+impl BuilderState {
+    fn new() -> Self {
+        Self {
+            filters: vec![FilterDraft {
+                column: None,
+                operator: Operator::Eq,
+                value: String::new(),
+                join: Join::And,
+            }],
+            order_column: None,
+            order_dir: SortDir::Asc,
+            limit: PREVIEW_LIMIT.to_string(),
+            show_sql: false,
+            error: None,
+        }
+    }
+
+    fn to_spec(&self, database: &str, table: &str, columns: &[String]) -> Result<QuerySpec, String> {
+        let mut filters = Vec::new();
+        for (index, draft) in self.filters.iter().enumerate() {
+            if draft.column.is_none() {
+                // An untouched blank row means "no filter".
+                if draft.value.trim().is_empty() && draft.operator == Operator::Eq {
+                    continue;
+                }
+                return Err(format!("Filtro {}: elige una columna.", index + 1));
+            }
+            let column = draft.column.clone().unwrap_or_default();
+            if !columns.iter().any(|name| name == &column) {
+                return Err(format!(
+                    "Filtro {}: la columna «{column}» no existe en el resultado.",
+                    index + 1
+                ));
+            }
+            if draft.operator.needs_value() && draft.value.trim().is_empty() {
+                return Err(format!(
+                    "Filtro {}: escribe un valor o usa «es nulo».",
+                    index + 1
+                ));
+            }
+            filters.push(Filter {
+                column,
+                operator: draft.operator,
+                value: draft.value.clone(),
+                join: if filters.is_empty() {
+                    Join::And
+                } else {
+                    draft.join
+                },
+            });
+        }
+        let order_by = match &self.order_column {
+            Some(column) if columns.iter().any(|name| name == column) => {
+                Some((column.clone(), self.order_dir))
+            }
+            Some(column) => {
+                return Err(format!(
+                    "Orden: la columna «{column}» no existe en el resultado."
+                ));
+            }
+            None => None,
+        };
+        let limit: u32 = self
+            .limit
+            .trim()
+            .parse()
+            .map_err(|_| "El límite debe ser un número entero (1 o más).".to_string())?;
+        if limit == 0 {
+            return Err("El límite debe ser mayor que 0.".into());
+        }
+        Ok(QuerySpec {
+            database: database.to_string(),
+            table: table.to_string(),
+            filters,
+            order_by,
+            limit,
+        })
+    }
+}
+
+/// Cached grid layout: column widths/offsets, header galleys and a bounded
+/// cache of laid-out cell text (visible cells never re-shape while scrolling).
+struct GridCache {
+    widths: Vec<f32>,
+    col_offsets: Vec<f32>,
+    header_galleys: Vec<Arc<Galley>>,
+    char_w: f32,
+    cells: HashMap<(u32, u32), Arc<Galley>>,
+    order: VecDeque<(u32, u32)>,
+}
+
+impl GridCache {
+    fn new() -> Self {
+        Self {
+            widths: Vec::new(),
+            col_offsets: Vec::new(),
+            header_galleys: Vec::new(),
+            char_w: 7.0,
+            cells: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.widths.clear();
+        self.col_offsets.clear();
+        self.header_galleys.clear();
+        self.cells.clear();
+        self.order.clear();
+    }
+}
+
+struct TableTab {
+    id: u64,
+    conn_id: u64,
+    database: String,
+    table: String,
+    state: TabState,
+    pending: bool,
+    data: Option<DataSet>,
+    grid: GridCache,
+    selection: Option<Selection>,
+    builder: BuilderState,
+}
+
+pub struct App {
+    ctx: egui::Context,
+    connections: Vec<ConnectionConfig>,
+    selected: Option<u64>,
+    dialog: Option<ConnectionDialog>,
+    connect_dialog: Option<ConnectDialog>,
+    status: String,
+
+    event_tx: Sender<db::Event>,
+    event_rx: Receiver<db::Event>,
+    workers: HashMap<u64, Sender<db::Command>>,
+    sessions: HashMap<u64, u64>,
+    passwords: HashMap<u64, String>,
+    conn_state: HashMap<u64, ConnState>,
+    expanded_conns: HashSet<u64>,
+    trees: HashMap<u64, ConnTree>,
+
+    tabs: Vec<TableTab>,
+    active_tab: Option<u64>,
+    next_tab_id: u64,
+}
+
+impl App {
+    pub fn new(ctx: egui::Context) -> Self {
+        let (event_tx, event_rx) = channel();
+        let (connections, warning) = store::load();
+        let mut passwords = secrets::load();
+        passwords.retain(|id, _| connections.iter().any(|c| c.id == *id));
+        Self {
+            ctx,
+            connections,
+            selected: None,
+            dialog: None,
+            connect_dialog: None,
+            status: warning.unwrap_or_else(|| "Listo".to_string()),
+            event_tx,
+            event_rx,
+            workers: HashMap::new(),
+            sessions: HashMap::new(),
+            passwords,
+            conn_state: HashMap::new(),
+            expanded_conns: HashSet::new(),
+            trees: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 1,
+        }
+    }
+
+    fn open_new_dialog(&mut self) {
+        let next_id = self.connections.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        self.dialog = Some(ConnectionDialog::new(next_id));
+    }
+
+    fn connection_name(&self, id: u64) -> String {
+        self.connections
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default()
+    }
+
+    // ----- events from driver threads -------------------------------------
+
+    fn poll_events(&mut self) {
+        while let Ok(event) = self.event_rx.try_recv() {
+            // Events from a worker we already dropped are stale.
+            if self.sessions.get(&event.conn_id) != Some(&event.session) {
+                continue;
+            }
+            self.handle_event(event);
+        }
+    }
+
+    fn handle_event(&mut self, event: db::Event) {
+        let id = event.conn_id;
+        match event.kind {
+            db::EventKind::Connected { databases } => {
+                let name = self.connection_name(id);
+                let count = databases.len();
+                self.conn_state.insert(id, ConnState::Connected);
+                self.expanded_conns.insert(id);
+                self.trees.insert(
+                    id,
+                    ConnTree {
+                        databases,
+                        expanded_dbs: HashSet::new(),
+                        tables: HashMap::new(),
+                    },
+                );
+                self.status = match secrets::store(&self.passwords) {
+                    Ok(()) => format!("Conectado a «{name}» · {count} bases de datos"),
+                    Err(e) => {
+                        format!("Conectado a «{name}» · no se pudo guardar la contraseña: {e}")
+                    }
+                };
+            }
+            db::EventKind::ConnectFailed {
+                message,
+                auth_failed,
+            } => {
+                // Wrong user/password: forget it (memory + disk) so the next
+                // attempt asks again. Timeouts and other errors keep it.
+                if auth_failed {
+                    self.passwords.remove(&id);
+                    let _ = secrets::store(&self.passwords);
+                }
+                self.conn_state.insert(id, ConnState::Failed(message.clone()));
+                self.expanded_conns.insert(id);
+                self.status = format!("No se pudo conectar: {message}");
+            }
+            db::EventKind::Tables { database, tables } => {
+                let count = tables.len();
+                if let Some(tree) = self.trees.get_mut(&id) {
+                    tree.tables.insert(database.clone(), Ok(tables));
+                }
+                self.status = format!("«{database}» · {count} tablas");
+            }
+            db::EventKind::TablesFailed { database, message } => {
+                if let Some(tree) = self.trees.get_mut(&id) {
+                    tree.tables
+                        .insert(database.clone(), Err(message.clone()));
+                }
+                self.status = format!("No se pudieron listar las tablas de «{database}»: {message}");
+            }
+            db::EventKind::TableData { tab_id, result } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.pending = false;
+                    match result {
+                        Ok(table) => {
+                            let rows = table.data.row_count();
+                            let summary = format!(
+                                "«{}» · {} filas · {} ms",
+                                tab.table,
+                                format_count(rows),
+                                table.elapsed_ms
+                            );
+                            tab.data = Some(table.data);
+                            tab.grid.reset();
+                            tab.selection = None;
+                            tab.state = TabState::Ready;
+                            self.status = summary;
+                        }
+                        Err(message) => {
+                            if tab.data.is_some() {
+                                tab.builder.error = Some(message.clone());
+                                self.status = format!("Error en la consulta: {message}");
+                            } else {
+                                self.status = format!("Error al abrir «{}»: {message}", tab.table);
+                                tab.state = TabState::Error(message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- connection lifecycle -------------------------------------------
+
+    fn request_connect(&mut self, id: u64) {
+        let Some(config) = self.connections.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        if config.kind != DriverKind::MySql {
+            self.status = format!(
+                "El driver {} todavía no está implementado.",
+                config.kind.name()
+            );
+            return;
+        }
+        if matches!(
+            self.conn_state.get(&id),
+            Some(ConnState::Connecting) | Some(ConnState::Connected)
+        ) {
+            return;
+        }
+        if !self.workers.contains_key(&id) {
+            match db::spawn(id, config.kind, self.event_tx.clone(), self.ctx.clone()) {
+                Ok(tx) => {
+                    self.workers.insert(id, tx);
+                }
+                Err(message) => {
+                    self.status = message;
+                    return;
+                }
+            }
+        }
+        match self.passwords.get(&id).cloned() {
+            Some(password) => self.start_connect(&config, password),
+            None => self.connect_dialog = Some(ConnectDialog::new(&config, None)),
+        }
+    }
+
+    fn start_connect(&mut self, config: &ConnectionConfig, password: String) {
+        let id = config.id;
+        let session = {
+            let entry = self.sessions.entry(id).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        self.passwords.insert(id, password.clone());
+        self.conn_state.insert(id, ConnState::Connecting);
+        self.status = format!("Conectando a «{}»…", config.name);
+        if let Some(tx) = self.workers.get(&id) {
+            let _ = tx.send(db::Command::Connect {
+                session,
+                config: config.clone(),
+                password,
+            });
+        }
+    }
+
+    fn disconnect(&mut self, id: u64) {
+        let name = self.connection_name(id);
+        self.workers.remove(&id);
+        self.sessions.remove(&id);
+        self.conn_state.remove(&id);
+        self.trees.remove(&id);
+        self.expanded_conns.remove(&id);
+        let closed_active = self
+            .active_tab
+            .map(|tab_id| {
+                self.tabs
+                    .iter()
+                    .any(|t| t.id == tab_id && t.conn_id == id)
+            })
+            .unwrap_or(false);
+        self.tabs.retain(|t| t.conn_id != id);
+        if closed_active {
+            self.active_tab = self.tabs.last().map(|t| t.id);
+        }
+        if !name.is_empty() {
+            self.status = format!("Desconectado de «{name}».");
+        }
+    }
+
+    fn delete_connection(&mut self, id: u64) {
+        let Some(position) = self.connections.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let backup = self.connections.clone();
+        self.disconnect(id);
+        let removed = self.connections.remove(position);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        match store::save(&self.connections) {
+            Ok(()) => {
+                self.passwords.remove(&id);
+                let _ = secrets::store(&self.passwords);
+                self.status = format!("Conexión «{}» eliminada.", removed.name);
+            }
+            Err(e) => {
+                self.connections = backup;
+                self.status = format!("No se pudo guardar: {e}");
+            }
+        }
+    }
+
+    // ----- tree expansion / table opening ---------------------------------
+
+    fn toggle_db(&mut self, id: u64, database: String) {
+        let Some(tree) = self.trees.get_mut(&id) else {
+            return;
+        };
+        let opening = if tree.expanded_dbs.contains(&database) {
+            tree.expanded_dbs.remove(&database);
+            false
+        } else {
+            tree.expanded_dbs.insert(database.clone());
+            true
+        };
+        if opening && !tree.tables.contains_key(&database) {
+            let session = self.sessions.get(&id).copied().unwrap_or(0);
+            if let Some(tx) = self.workers.get(&id) {
+                let _ = tx.send(db::Command::LoadTables {
+                    session,
+                    database,
+                });
+            }
+        }
+    }
+
+    fn open_table(&mut self, conn_id: u64, database: String, table: String) {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.conn_id == conn_id && t.database == database && t.table == table)
+        {
+            self.active_tab = Some(tab.id);
+            return;
+        }
+        if !self.workers.contains_key(&conn_id) {
+            self.status = "La conexión no está activa.".into();
+            return;
+        }
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let spec = QuerySpec {
+            database: database.clone(),
+            table: table.clone(),
+            filters: Vec::new(),
+            order_by: None,
+            limit: PREVIEW_LIMIT,
+        };
+        self.tabs.push(TableTab {
+            id: tab_id,
+            conn_id,
+            database,
+            table: table.clone(),
+            state: TabState::Loading,
+            pending: true,
+            data: None,
+            grid: GridCache::new(),
+            selection: None,
+            builder: BuilderState::new(),
+        });
+        self.active_tab = Some(tab_id);
+        self.status = format!("Cargando «{table}»…");
+        let session = self.sessions.get(&conn_id).copied().unwrap_or(0);
+        if let Some(tx) = self.workers.get(&conn_id) {
+            let _ = tx.send(db::Command::LoadTable {
+                session,
+                tab_id,
+                spec,
+            });
+        }
+    }
+
+    fn apply_query(&mut self, tab_id: u64) {
+        let Some(position) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let (conn_id, spec_result) = {
+            let tab = &self.tabs[position];
+            let columns: Vec<String> = tab
+                .data
+                .as_ref()
+                .map(|data| data.columns().iter().map(|c| c.name().to_string()).collect())
+                .unwrap_or_default();
+            (
+                tab.conn_id,
+                tab.builder.to_spec(&tab.database, &tab.table, &columns),
+            )
+        };
+        match spec_result {
+            Ok(spec) => {
+                let session = self.sessions.get(&conn_id).copied().unwrap_or(0);
+                let Some(tx) = self.workers.get(&conn_id) else {
+                    self.status = "La conexión no está activa.".into();
+                    return;
+                };
+                let tab = &mut self.tabs[position];
+                tab.builder.error = None;
+                tab.pending = true;
+                self.status = format!("Ejecutando consulta sobre «{}»…", tab.table);
+                let _ = tx.send(db::Command::LoadTable {
+                    session,
+                    tab_id,
+                    spec,
+                });
+            }
+            Err(message) => {
+                self.tabs[position].builder.error = Some(message);
+            }
+        }
+    }
+
+    fn close_tab(&mut self, tab_id: u64) {
+        let Some(position) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        self.tabs.remove(position);
+        if self.active_tab == Some(tab_id) {
+            self.active_tab = self
+                .tabs
+                .get(position)
+                .or_else(|| self.tabs.last())
+                .map(|t| t.id);
+        }
+    }
+
+    // ----- panels ----------------------------------------------------------
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let p = palette();
+        egui::Panel::top("toolbar")
+            .resizable(false)
+            .exact_size(40.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    {
+                        let painter = ui.painter();
+                        painter.rect_filled(mark, CornerRadius::same(3), p.accent);
+                        painter.text(
+                            mark.center(),
+                            Align2::CENTER_CENTER,
+                            "G",
+                            bold_font(11.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Gestor DB")
+                            .font(bold_font(13.0))
+                            .color(p.text),
+                    );
+                    ui.add_space(10.0);
+                    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(sep, CornerRadius::ZERO, p.border);
+                    ui.add_space(6.0);
+                    let new_btn = ui.add(egui::Button::new(
+                        RichText::new("+  Nueva conexión…")
+                            .font(font(12.5))
+                            .color(p.text),
+                    ));
+                    if new_btn.clicked() {
+                        self.open_new_dialog();
+                    }
+                });
+            });
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let p = palette();
+        egui::Panel::bottom("status")
+            .resizable(false)
+            .exact_size(24.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new(&self.status).size(11.0).color(p.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(concat!("Gestor DB ", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let p = palette();
+        let mut action: Option<SidebarAction> = None;
+
+        egui::Panel::left("connections")
+            .resizable(true)
+            .default_size(264.0)
+            .min_size(210.0)
+            .max_size(380.0)
+            .frame(egui::Frame::NONE.fill(p.panel))
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("CONEXIONES")
+                            .font(bold_font(10.5))
+                            .color(p.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        let add = ui.add(
+                            egui::Button::new(RichText::new("+").font(bold_font(12.0)))
+                                .min_size(Vec2::splat(20.0)),
+                        );
+                        if add.on_hover_text("Nueva conexión").clicked() {
+                            action = Some(SidebarAction::New);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let (rule, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(rule, CornerRadius::ZERO, p.border);
+
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.connections.is_empty() {
+                            ui.add_space(30.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Sin conexiones")
+                                        .font(bold_font(12.0))
+                                        .color(p.text),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Usa «Nueva conexión…»\npara agregar una.")
+                                        .size(11.0)
+                                        .color(p.muted),
+                                );
+                            });
+                            return;
+                        }
+                        for conn in &self.connections {
+                            let id = conn.id;
+                            let state = self
+                                .conn_state
+                                .get(&id)
+                                .cloned()
+                                .unwrap_or(ConnState::Idle);
+                            let expanded = self.expanded_conns.contains(&id);
+                            let (resp, rect) =
+                                conn_row(ui, conn, self.selected == Some(id), expanded, &state);
+                            let on_chevron = resp
+                                .interact_pointer_pos()
+                                .map(|pos| pos.x <= rect.min.x + 20.0)
+                                .unwrap_or(false);
+                            if resp.clicked() {
+                                if on_chevron {
+                                    action = Some(SidebarAction::ToggleConn(id));
+                                } else {
+                                    action = Some(SidebarAction::Select(id));
+                                }
+                            }
+                            if resp.double_clicked() {
+                                action = Some(if matches!(state, ConnState::Connected) {
+                                    SidebarAction::ToggleConn(id)
+                                } else {
+                                    SidebarAction::Connect(id)
+                                });
+                            }
+                            resp.context_menu(|ui| {
+                                match &state {
+                                    ConnState::Connected | ConnState::Connecting => {
+                                        if ui.button("Desconectar").clicked() {
+                                            action = Some(SidebarAction::Disconnect(id));
+                                            ui.close();
+                                        }
+                                    }
+                                    ConnState::Idle | ConnState::Failed(_) => {
+                                        if ui.button("Conectar").clicked() {
+                                            action = Some(SidebarAction::Connect(id));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Editar…").clicked() {
+                                    action = Some(SidebarAction::Edit(id));
+                                    ui.close();
+                                }
+                                if ui.button("Eliminar").clicked() {
+                                    action = Some(SidebarAction::Delete(id));
+                                    ui.close();
+                                }
+                            });
+
+                            if !expanded {
+                                continue;
+                            }
+                            match &state {
+                                ConnState::Idle => {
+                                    note_row(ui, 48.0, "Doble clic para conectar.", p.muted);
+                                }
+                                ConnState::Connecting => {
+                                    note_row(ui, 48.0, "Conectando…", p.muted);
+                                }
+                                ConnState::Failed(message) => {
+                                    note_row(ui, 48.0, message, p.error).on_hover_text(message);
+                                }
+                                ConnState::Connected => {
+                                    let Some(tree) = self.trees.get(&id) else {
+                                        continue;
+                                    };
+                                    for db_name in &tree.databases {
+                                        let db_open = tree.expanded_dbs.contains(db_name);
+                                        let (db_resp, _) = db_row(ui, db_name, db_open);
+                                        if db_resp.clicked() {
+                                            action = Some(SidebarAction::ToggleDb(
+                                                id,
+                                                db_name.clone(),
+                                            ));
+                                        }
+                                        if !db_open {
+                                            continue;
+                                        }
+                                        match tree.tables.get(db_name) {
+                                            None => {
+                                                note_row(ui, 40.0, "Cargando…", p.muted);
+                                            }
+                                            Some(Err(message)) => {
+                                                note_row(ui, 40.0, message, p.error)
+                                                    .on_hover_text(message);
+                                            }
+                                            Some(Ok(tables)) => {
+                                                if tables.is_empty() {
+                                                    note_row(ui, 56.0, "Sin tablas", p.muted);
+                                                }
+                                                for info in tables {
+                                                    let active = self
+                                                        .active_tab
+                                                        .and_then(|tab_id| {
+                                                            self.tabs
+                                                                .iter()
+                                                                .find(|t| t.id == tab_id)
+                                                        })
+                                                        .map(|t| {
+                                                            t.conn_id == id
+                                                                && t.database == *db_name
+                                                                && t.table == info.name
+                                                        })
+                                                        .unwrap_or(false);
+                                                    let (table_resp, _) =
+                                                        table_row(ui, info, active);
+                                                    if table_resp.double_clicked() {
+                                                        action = Some(SidebarAction::OpenTable(
+                                                            id,
+                                                            db_name.clone(),
+                                                            info.name.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        match action {
+            None => {}
+            Some(SidebarAction::New) => self.open_new_dialog(),
+            Some(SidebarAction::Select(id)) => self.selected = Some(id),
+            Some(SidebarAction::Edit(id)) => {
+                if let Some(config) = self.connections.iter().find(|c| c.id == id) {
+                    let has_saved = self.passwords.contains_key(&id);
+                    self.dialog = Some(ConnectionDialog::edit(config, has_saved));
+                }
+            }
+            Some(SidebarAction::Delete(id)) => self.delete_connection(id),
+            Some(SidebarAction::ToggleConn(id)) => {
+                if !self.expanded_conns.remove(&id) {
+                    self.expanded_conns.insert(id);
+                }
+            }
+            Some(SidebarAction::Connect(id)) => self.request_connect(id),
+            Some(SidebarAction::Disconnect(id)) => self.disconnect(id),
+            Some(SidebarAction::ToggleDb(id, database)) => self.toggle_db(id, database),
+            Some(SidebarAction::OpenTable(id, database, table)) => {
+                self.open_table(id, database, table)
+            }
+        }
+    }
+
+    fn editor(&mut self, ui: &mut Ui) {
+        let p = palette();
+        egui::CentralPanel::no_frame()
+            .frame(egui::Frame::NONE.fill(p.surface))
+            .show(ui, |ui| {
+                self.builder_bar(ui);
+                if self.tabs.is_empty() {
+                    self.empty_workspace(ui);
+                } else {
+                    self.tab_strip(ui);
+                    self.tab_body(ui);
+                }
+            });
+    }
+
+    fn builder_bar(&mut self, ui: &mut Ui) {
+        let p = palette();
+        let active_pos = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        let mut apply_tab: Option<u64> = None;
+        egui::Panel::bottom("query-builder")
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(10, 7)),
+            )
+            .show(ui, |ui| {
+                let ready = active_pos.is_some_and(|pos| {
+                    matches!(self.tabs[pos].state, TabState::Ready)
+                        && self.tabs[pos].data.is_some()
+                });
+                if ready {
+                    let pos = active_pos.unwrap();
+                    let tab = &mut self.tabs[pos];
+                    if builder_controls(ui, tab) {
+                        apply_tab = Some(tab.id);
+                    }
+                } else {
+                    builder_disabled_preview(ui);
+                }
+            });
+        if let Some(tab_id) = apply_tab {
+            self.apply_query(tab_id);
+        }
+    }
+
+    fn empty_workspace(&mut self, ui: &mut Ui) {
+        let p = palette();
+        let area = ui.available_rect_before_wrap();
+        let center = area.center();
+        let stroke = Stroke::new(1.5, p.border_strong);
+
+        let painter = ui.painter();
+        let glyph = Rect::from_center_size(
+            Pos2::new(center.x, center.y - 45.0),
+            Vec2::new(48.0, 36.0),
+        );
+        painter.rect_filled(glyph, CornerRadius::same(2), p.panel);
+        painter.rect_stroke(glyph, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        let hdr_y = glyph.min.y + 12.0;
+        painter.hline(glyph.min.x..=glyph.max.x, hdr_y, stroke);
+        painter.vline(glyph.min.x + 18.0, hdr_y..=glyph.max.y, stroke);
+        painter.vline(glyph.min.x + 32.0, hdr_y..=glyph.max.y, stroke);
+        painter.text(
+            Pos2::new(center.x, center.y - 2.0),
+            Align2::CENTER_CENTER,
+            "Sin tabla abierta",
+            bold_font(13.0),
+            p.text,
+        );
+        painter.text(
+            Pos2::new(center.x, center.y + 18.0),
+            Align2::CENTER_CENTER,
+            "Conecta un servidor y abre una tabla desde el árbol para ver sus datos aquí.",
+            font(11.5),
+            p.muted,
+        );
+
+        let btn_rect = Rect::from_center_size(
+            Pos2::new(center.x, center.y + 50.0),
+            Vec2::new(136.0, 26.0),
+        );
+        let button = egui::Button::new(
+            RichText::new("Nueva conexión…")
+                .font(font(12.0))
+                .color(Color32::WHITE),
+        )
+        .fill(p.accent)
+        .stroke(Stroke::new(1.0, p.accent));
+        if ui.put(btn_rect, button).clicked() {
+            self.open_new_dialog();
+        }
+    }
+
+    fn tab_strip(&mut self, ui: &mut Ui) {
+        let p = palette();
+        let full_w = ui.available_width();
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(full_w, 28.0), Sense::hover());
+        {
+            let painter = ui.painter();
+            painter.rect_filled(bar, CornerRadius::ZERO, p.panel);
+            painter.hline(
+                bar.min.x..=bar.max.x,
+                bar.max.y - 0.5,
+                Stroke::new(1.0, p.border),
+            );
+        }
+
+        let mut clicked: Option<u64> = None;
+        let mut closed: Option<u64> = None;
+        let mut x = bar.min.x;
+        for tab in &self.tabs {
+            let text_w = text_width(ui, &tab.table, font(12.0));
+            let w = (text_w + 44.0).clamp(104.0, 250.0);
+            let tab_rect = Rect::from_min_size(Pos2::new(x, bar.min.y), Vec2::new(w, 28.0));
+            let active = self.active_tab == Some(tab.id);
+            let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", tab.id)), Sense::click());
+            {
+                let painter = ui.painter();
+                let bg = if active {
+                    p.surface
+                } else if resp.hovered() {
+                    p.hover
+                } else {
+                    p.panel
+                };
+                painter.rect_filled(tab_rect, CornerRadius::ZERO, bg);
+                if active {
+                    painter.rect_filled(
+                        Rect::from_min_size(tab_rect.min, Vec2::new(tab_rect.width(), 2.0)),
+                        CornerRadius::ZERO,
+                        p.accent,
+                    );
+                }
+                painter.vline(
+                    tab_rect.min.x + 0.5,
+                    tab_rect.min.y..=tab_rect.max.y,
+                    Stroke::new(1.0, p.border),
+                );
+                painter.vline(
+                    tab_rect.max.x - 0.5,
+                    tab_rect.min.y..=tab_rect.max.y,
+                    Stroke::new(1.0, p.border),
+                );
+            }
+            let mut job = LayoutJob::simple_singleline(
+                tab.table.clone(),
+                font(12.0),
+                if active { p.text } else { p.muted },
+            );
+            job.wrap.max_width = (w - 36.0).max(20.0);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let label = ui.painter().layout_job(job);
+            ui.painter().galley(
+                Pos2::new(
+                    tab_rect.min.x + 10.0,
+                    tab_rect.center().y - label.size().y * 0.5,
+                ),
+                label,
+                p.text,
+            );
+
+            let close_rect = Rect::from_center_size(
+                Pos2::new(tab_rect.max.x - 16.0, tab_rect.center().y),
+                Vec2::splat(16.0),
+            );
+            let close =
+                ui.interact(close_rect, ui.scope_id().with(("tab-close", tab.id)), Sense::click());
+            {
+                let painter = ui.painter();
+                let color = if close.hovered() { p.text } else { p.muted };
+                if close.hovered() {
+                    painter.rect_filled(close_rect, CornerRadius::same(2), p.border);
+                }
+                let center = close_rect.center();
+                let s = 3.0;
+                painter.line_segment(
+                    [center + Vec2::new(-s, -s), center + Vec2::new(s, s)],
+                    Stroke::new(1.3, color),
+                );
+                painter.line_segment(
+                    [center + Vec2::new(-s, s), center + Vec2::new(s, -s)],
+                    Stroke::new(1.3, color),
+                );
+            }
+
+            if close.clicked() {
+                closed = Some(tab.id);
+            } else if resp.clicked() {
+                clicked = Some(tab.id);
+            }
+            x += w;
+            if x > bar.max.x {
+                break;
+            }
+        }
+
+        if let Some(tab_id) = closed {
+            self.close_tab(tab_id);
+        } else if let Some(tab_id) = clicked {
+            self.active_tab = Some(tab_id);
+        }
+    }
+
+    fn tab_body(&mut self, ui: &mut Ui) {
+        let Some(active) = self.active_tab else {
+            return;
+        };
+        let Some(position) = self.tabs.iter().position(|t| t.id == active) else {
+            return;
+        };
+        let tab = &mut self.tabs[position];
+        match &tab.state {
+            TabState::Loading => {
+                let title = format!("Cargando «{}»…", tab.table);
+                centered_message(ui, &title, None);
+            }
+            TabState::Error(message) => {
+                let detail = message.clone();
+                centered_message(ui, "No se pudo abrir la tabla", Some(&detail));
+            }
+            TabState::Ready => {
+                if let Some(status) = paint_grid(ui, tab) {
+                    self.status = status;
+                }
+                if tab.pending {
+                    let p = palette();
+                    let area = ui.max_rect();
+                    ui.painter().text(
+                        Pos2::new(area.max.x - 12.0, area.min.y + 14.0),
+                        Align2::RIGHT_CENTER,
+                        "Ejecutando consulta…",
+                        font(11.0),
+                        p.muted,
+                    );
+                }
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut dialog) = self.dialog.take() {
+            match dialog.show(ctx) {
+                DialogAction::StayOpen => self.dialog = Some(dialog),
+                DialogAction::Cancel => {}
+                DialogAction::Submit(config, editing, password) => {
+                    let mut next = self.connections.clone();
+                    let existing =
+                        editing.and_then(|id| next.iter().position(|c| c.id == id));
+                    let updated = existing.is_some();
+                    match existing {
+                        Some(position) => next[position] = config.clone(),
+                        None => next.push(config.clone()),
+                    }
+                    match store::save(&next) {
+                        Ok(()) => {
+                            if let Some(id) = editing {
+                                self.disconnect(id);
+                            }
+                            if let Some(password) = password {
+                                self.passwords.insert(config.id, password);
+                            }
+                            self.connections = next;
+                            self.selected = Some(config.id);
+                            self.status = if updated {
+                                format!("Conexión «{}» actualizada.", config.name)
+                            } else {
+                                format!("Conexión «{}» guardada.", config.name)
+                            };
+                        }
+                        Err(e) => {
+                            self.status = format!("No se pudo guardar: {e}");
+                            self.dialog = Some(
+                                dialog.with_error(format!("No se pudo guardar la conexión: {e}")),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(mut prompt) = self.connect_dialog.take() {
+            match prompt.show(ctx) {
+                ConnectAction::StayOpen => self.connect_dialog = Some(prompt),
+                ConnectAction::Cancel => {}
+                ConnectAction::Submit(password) => {
+                    if let Some(config) = self
+                        .connections
+                        .iter()
+                        .find(|c| c.id == prompt.conn_id)
+                        .cloned()
+                    {
+                        self.start_connect(&config, password);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.poll_events();
+        self.toolbar(ui);
+        self.status_bar(ui);
+        self.sidebar(ui);
+        self.editor(ui);
+        self.dialogs(ui.ctx());
+    }
+}
+
+// ----- sidebar rows --------------------------------------------------------
+
+fn conn_row(
+    ui: &mut Ui,
+    conn: &ConnectionConfig,
+    selected: bool,
+    expanded: bool,
+    state: &ConnState,
+) -> (egui::Response, Rect) {
+    let p = palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+            CornerRadius::ZERO,
+            p.accent,
+        );
+    } else if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
+    }
+    paint_chevron(
+        painter,
+        Pos2::new(rect.min.x + 11.0, rect.min.y + 22.0),
+        expanded,
+        p.muted,
+    );
+    let badge = Rect::from_min_size(Pos2::new(rect.min.x + 20.0, rect.min.y + 11.0), Vec2::splat(22.0));
+    painter.rect_filled(badge, CornerRadius::same(3), theme::engine_color(conn.kind));
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        theme::engine_code(conn.kind),
+        bold_font(9.0),
+        Color32::WHITE,
+    );
+    let tx = rect.min.x + 48.0;
+    painter.text(
+        Pos2::new(tx, rect.min.y + 15.0),
+        Align2::LEFT_CENTER,
+        &conn.name,
+        font(12.5),
+        p.text,
+    );
+    let subtitle = match state {
+        ConnState::Connecting => "Conectando…".to_string(),
+        _ => conn.summary(),
+    };
+    let subtitle_color = if matches!(state, ConnState::Failed(_)) {
+        p.error
+    } else {
+        p.muted
+    };
+    painter.text(
+        Pos2::new(tx, rect.min.y + 31.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        font(11.0),
+        subtitle_color,
+    );
+    let dot = match state {
+        ConnState::Connected => Some(Color32::from_rgb(0x2E, 0x8B, 0x57)),
+        ConnState::Failed(_) => Some(p.error),
+        ConnState::Connecting => Some(Color32::from_rgb(0xC0, 0x8A, 0x2E)),
+        ConnState::Idle => None,
+    };
+    if let Some(color) = dot {
+        painter.circle_filled(Pos2::new(rect.max.x - 14.0, rect.min.y + 22.0), 3.5, color);
+    }
+    painter.hline(
+        rect.min.x..=rect.max.x,
+        rect.max.y - 0.5,
+        Stroke::new(1.0, p.border),
+    );
+    (resp, rect)
+}
+
+fn db_row(ui: &mut Ui, name: &str, expanded: bool) -> (egui::Response, Rect) {
+    let p = palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
+    }
+    paint_chevron(
+        painter,
+        Pos2::new(rect.min.x + 28.0, rect.center().y),
+        expanded,
+        p.muted,
+    );
+    painter.text(
+        Pos2::new(rect.min.x + 40.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        font(12.0),
+        p.text,
+    );
+    (resp, rect)
+}
+
+fn table_row(ui: &mut Ui, info: &db::TableInfo, active: bool) -> (egui::Response, Rect) {
+    let p = palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
+    }
+    let icon = Rect::from_min_size(
+        Pos2::new(rect.min.x + 40.0, rect.center().y - 5.0),
+        Vec2::splat(10.0),
+    );
+    paint_table_icon(
+        painter,
+        icon,
+        if info.is_view { p.muted } else { p.border_strong },
+    );
+    painter.text(
+        Pos2::new(rect.min.x + 56.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        &info.name,
+        font(12.0),
+        if info.is_view { p.muted } else { p.text },
+    );
+    (resp, rect)
+}
+
+fn note_row(ui: &mut Ui, indent_x: f32, text: &str, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(
+        Pos2::new(rect.min.x + indent_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        font(11.0),
+        color,
+    );
+    resp
+}
+
+fn paint_chevron(painter: &Painter, center: Pos2, open: bool, color: Color32) {
+    let points = if open {
+        vec![
+            center + Vec2::new(-3.5, -1.8),
+            center + Vec2::new(0.0, 2.2),
+            center + Vec2::new(3.5, -1.8),
+        ]
+    } else {
+        vec![
+            center + Vec2::new(-1.8, -3.5),
+            center + Vec2::new(2.2, 0.0),
+            center + Vec2::new(-1.8, 3.5),
+        ]
+    };
+    painter.line(points, Stroke::new(1.4, color));
+}
+
+fn paint_table_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    painter.rect_stroke(rect, CornerRadius::same(1), stroke, StrokeKind::Inside);
+    let hy = rect.min.y + 3.5;
+    painter.hline(rect.min.x..=rect.max.x, hy, stroke);
+    painter.vline(rect.min.x + 3.5, hy..=rect.max.y, stroke);
+}
+
+// ----- query builder strip --------------------------------------------------
+
+/// Draws the builder bound to the active tab. Returns true when `Aplicar` was
+/// clicked (the caller runs the query).
+fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
+    let p = palette();
+    let columns: Vec<String> = tab
+        .data
+        .as_ref()
+        .map(|data| data.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+    let pending = tab.pending;
+    let mut apply = false;
+
+    ui.add_enabled_ui(!pending, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("CONSTRUCTOR DE CONSULTA")
+                    .font(bold_font(10.0))
+                    .color(p.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let apply_btn = ui.add(
+                    egui::Button::new(
+                        RichText::new("Aplicar")
+                            .font(font(12.5))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .stroke(Stroke::new(1.0, p.accent)),
+                );
+                if apply_btn.clicked() {
+                    apply = true;
+                }
+                if ui.add(egui::Button::new("Limpiar")).clicked() {
+                    tab.builder = BuilderState::new();
+                }
+                let sql_label = if tab.builder.show_sql {
+                    "Ocultar SQL"
+                } else {
+                    "Ver SQL"
+                };
+                if ui.add(egui::Button::new(sql_label)).clicked() {
+                    tab.builder.show_sql = !tab.builder.show_sql;
+                }
+            });
+        });
+
+        let mut remove_index: Option<usize> = None;
+        let filter_count = tab.builder.filters.len();
+        for index in 0..filter_count {
+            ui.horizontal(|ui| {
+                let draft = &mut tab.builder.filters[index];
+                let column_text = draft.column.clone().unwrap_or_else(|| "Columna".into());
+                egui::ComboBox::from_id_salt(("qb_col", index))
+                    .selected_text(column_text)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.column, None, "—");
+                        for column in &columns {
+                            ui.selectable_value(&mut draft.column, Some(column.clone()), column.as_str());
+                        }
+                    });
+                egui::ComboBox::from_id_salt(("qb_op", index))
+                    .selected_text(draft.operator.name())
+                    .width(118.0)
+                    .show_ui(ui, |ui| {
+                        for operator in Operator::ALL {
+                            ui.selectable_value(&mut draft.operator, operator, operator.name());
+                        }
+                    });
+                ui.add_enabled(
+                    draft.operator.needs_value(),
+                    egui::TextEdit::singleline(&mut draft.value)
+                        .desired_width(170.0)
+                        .hint_text("Valor"),
+                );
+                ui.add_enabled_ui(index > 0, |ui| {
+                    egui::ComboBox::from_id_salt(("qb_join", index))
+                        .selected_text(draft.join.name())
+                        .width(52.0)
+                        .show_ui(ui, |ui| {
+                            for join in Join::ALL {
+                                ui.selectable_value(&mut draft.join, join, join.name());
+                            }
+                        });
+                });
+                let can_remove = filter_count > 1;
+                if ui
+                    .add_enabled(
+                        can_remove,
+                        egui::Button::new("×").min_size(Vec2::splat(22.0)),
+                    )
+                    .clicked()
+                {
+                    remove_index = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove_index {
+            tab.builder.filters.remove(index);
+        }
+
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new("+ Filtro")).clicked() {
+                tab.builder.filters.push(FilterDraft {
+                    column: None,
+                    operator: Operator::Eq,
+                    value: String::new(),
+                    join: Join::And,
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Orden").size(11.0).color(p.muted));
+            let order_text = tab.builder.order_column.clone().unwrap_or_else(|| "—".into());
+            egui::ComboBox::from_id_salt("qb_order")
+                .selected_text(order_text)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut tab.builder.order_column, None, "—");
+                    for column in &columns {
+                        ui.selectable_value(
+                            &mut tab.builder.order_column,
+                            Some(column.clone()),
+                            column.as_str(),
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("qb_order_dir")
+                .selected_text(tab.builder.order_dir.name())
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for direction in SortDir::ALL {
+                        ui.selectable_value(&mut tab.builder.order_dir, direction, direction.name());
+                    }
+                });
+            ui.label(RichText::new("Límite").size(11.0).color(p.muted));
+            ui.add(egui::TextEdit::singleline(&mut tab.builder.limit).desired_width(72.0));
+        });
+
+        if tab.builder.show_sql {
+            ui.add_space(2.0);
+            let preview = tab
+                .builder
+                .to_spec(&tab.database, &tab.table, &columns)
+                .map(|spec| build_query(&spec).display);
+            match preview {
+                Ok(sql) => {
+                    ui.add(
+                        egui::Label::new(RichText::new(sql).font(mono(11.5)).color(p.text))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                }
+                Err(message) => {
+                    ui.label(
+                        RichText::new(format!("SQL: {message}"))
+                            .size(11.0)
+                            .color(p.error),
+                    );
+                }
+            }
+        }
+        if let Some(error) = &tab.builder.error {
+            ui.label(RichText::new(error).size(11.0).color(p.error));
+        }
+    });
+
+    apply
+}
+
+/// Same strip, disabled, while no table is open.
+fn builder_disabled_preview(ui: &mut Ui) {
+    let p = palette();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("CONSTRUCTOR DE CONSULTA")
+                .font(bold_font(10.0))
+                .color(p.muted),
+        );
+    });
+    ui.add_space(2.0);
+    ui.add_enabled_ui(false, |ui| {
+        ui.horizontal(|ui| {
+            let mut column = String::new();
+            let mut operator = "=".to_owned();
+            let mut value = String::new();
+            let mut join = "Y".to_owned();
+            let mut order = String::new();
+            let mut limit = "200".to_owned();
+            egui::ComboBox::from_id_salt("qb_column")
+                .selected_text("Columna")
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut column, "—".to_owned(), "—");
+                });
+            egui::ComboBox::from_id_salt("qb_operator")
+                .selected_text("=")
+                .width(118.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut operator, "=".to_owned(), "=");
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut value)
+                    .desired_width(170.0)
+                    .hint_text("Valor"),
+            );
+            egui::ComboBox::from_id_salt("qb_join")
+                .selected_text("Y")
+                .width(52.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut join, "Y".to_owned(), "Y");
+                });
+            ui.add(egui::Button::new("×").min_size(Vec2::splat(22.0)));
+            ui.add_space(8.0);
+            ui.label(RichText::new("Orden").size(11.0).color(p.muted));
+            egui::ComboBox::from_id_salt("qb_order")
+                .selected_text("—")
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut order, String::new(), "—");
+                });
+            ui.label(RichText::new("Límite").size(11.0).color(p.muted));
+            ui.add(egui::TextEdit::singleline(&mut limit).desired_width(72.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::Button::new(
+                        RichText::new("Aplicar")
+                            .font(font(12.5))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .stroke(Stroke::new(1.0, p.accent)),
+                );
+                ui.add(egui::Button::new("Ver SQL"));
+            });
+        });
+    });
+}
+
+// ----- grid ----------------------------------------------------------------
+
+fn format_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn text_width(ui: &Ui, text: &str, font_id: eframe::egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font_id, Color32::BLACK)
+        .size()
+        .x
+}
+
+fn mono_char_width(ui: &Ui) -> f32 {
+    ui.painter()
+        .layout_no_wrap("0000000000".to_owned(), mono(12.0), Color32::BLACK)
+        .size()
+        .x
+        / 10.0
+}
+
+fn cell_char_len(cell: CellRef<'_>, cap: usize) -> usize {
+    match cell {
+        CellRef::Null => 4,
+        CellRef::Data(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => text.chars().take(cap).count(),
+            Err(_) => String::from_utf8_lossy(bytes).chars().take(cap).count(),
+        },
+    }
+}
+
+fn centered_message(ui: &mut Ui, title: &str, detail: Option<&str>) {
+    let p = palette();
+    let area = ui.available_rect_before_wrap();
+    let center = area.center();
+    let painter = ui.painter();
+    painter.text(
+        Pos2::new(center.x, center.y - 8.0),
+        Align2::CENTER_CENTER,
+        title,
+        bold_font(12.5),
+        p.text,
+    );
+    if let Some(detail) = detail {
+        painter.text(
+            Pos2::new(center.x, center.y + 12.0),
+            Align2::CENTER_CENTER,
+            detail,
+            font(11.5),
+            p.error,
+        );
+    }
+}
+
+/// Row range that intersects the viewport (`viewport` is in content coordinates).
+fn visible_rows(viewport: Rect, body_top: f32, row_count: usize) -> (usize, usize) {
+    if row_count == 0 || viewport.max.y <= body_top {
+        return (0, 0);
+    }
+    let first = ((viewport.min.y.max(body_top) - body_top) / GRID_ROW_H).floor() as usize;
+    let last = (((viewport.max.y - body_top) / GRID_ROW_H).ceil() as usize + 1).min(row_count);
+    let first = first.min(row_count);
+    (first, last.max(first))
+}
+
+/// Column range that intersects the viewport. Column offsets are monotonic, so
+/// both ends are a binary search: wide tables never touch off-screen columns.
+fn visible_columns(col_offsets: &[f32], viewport: Rect) -> (usize, usize) {
+    if col_offsets.len() < 2 {
+        return (0, 0);
+    }
+    let column_count = col_offsets.len() - 1;
+    let x_min = (viewport.min.x - GRID_ROWNUM_W).max(0.0);
+    let x_max = (viewport.max.x - GRID_ROWNUM_W).max(0.0);
+    let first = col_offsets
+        .partition_point(|&offset| offset <= x_min)
+        .saturating_sub(1);
+    let last = col_offsets
+        .partition_point(|&offset| offset < x_max)
+        .min(column_count);
+    (first.min(last), last)
+}
+
+/// Column under `x` (content coordinates relative to the first data column).
+fn col_index_at(col_offsets: &[f32], x: f32) -> Option<usize> {
+    let count = col_offsets.len().checked_sub(1)?;
+    if count == 0 || x < 0.0 || x >= col_offsets[count] {
+        return None;
+    }
+    let index = col_offsets
+        .partition_point(|&offset| offset <= x)
+        .saturating_sub(1);
+    (index < count).then_some(index)
+}
+
+fn prepare_grid_layout(ui: &Ui, data: &DataSet, cache: &mut GridCache) {
+    let p = palette();
+    let header_font = bold_font(11.5);
+    let char_w = mono_char_width(ui);
+    let sample_rows = data.row_count().min(WIDTH_SAMPLE_ROWS);
+    let mut widths = Vec::with_capacity(data.columns().len());
+    let mut offsets = Vec::with_capacity(data.columns().len() + 1);
+    let mut header_galleys = Vec::with_capacity(data.columns().len());
+    let mut x = 0.0;
+    for column in data.columns().iter() {
+        // Sizing samples a bounded number of rows: a million-row table must
+        // not pay an O(rows) pass just to open.
+        let mut max_chars = 0usize;
+        for row in 0..sample_rows {
+            max_chars = max_chars.max(cell_char_len(column.cell(row), 48));
+            if max_chars >= 48 {
+                break;
+            }
+        }
+        let header_w = text_width(ui, column.name(), header_font.clone());
+        let width = (header_w.max(max_chars as f32 * char_w) + 18.0).clamp(84.0, 360.0);
+        widths.push(width);
+        offsets.push(x);
+        x += width;
+
+        let mut job = LayoutJob::simple_singleline(column.name().to_owned(), header_font.clone(), p.text);
+        job.wrap.max_width = (width - 12.0).max(8.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        header_galleys.push(ui.painter().layout_job(job));
+    }
+    offsets.push(x);
+    cache.widths = widths;
+    cache.col_offsets = offsets;
+    cache.header_galleys = header_galleys;
+    cache.char_w = char_w;
+    cache.cells.clear();
+    cache.order.clear();
+}
+
+/// Fits `text` into `max_chars`, ending with `…` when it was cut. Only the
+/// first `max_chars + 1` characters are touched, so huge cells stay cheap.
+fn fit_text(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().take(max_chars + 1).count() > max_chars {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+/// Laid-out galley for one cell, cached by (row, col) in a bounded map. Text is
+/// pre-truncated to what fits the column, so shaping never handles huge cells.
+fn cell_galley(
+    painter: &Painter,
+    cells: &mut HashMap<(u32, u32), Arc<Galley>>,
+    order: &mut VecDeque<(u32, u32)>,
+    char_w: f32,
+    data: &DataSet,
+    row: usize,
+    col: usize,
+    width: f32,
+) -> Arc<Galley> {
+    let key = (row as u32, col as u32);
+    if let Some(cached) = cells.get(&key) {
+        return cached.clone();
+    }
+    let p = palette();
+    let column = &data.columns()[col];
+    let (text, color, italic) = match column.cell(row) {
+        CellRef::Null => ("NULL".to_owned(), p.muted, true),
+        CellRef::Data(bytes) => {
+            let raw = String::from_utf8_lossy(bytes);
+            let max_chars = (((width - 12.0) / char_w).floor() as usize).max(1);
+            let text = fit_text(&raw, max_chars);
+            (text, p.text, false)
+        }
+    };
+    let mut job = LayoutJob::simple_singleline(text, mono(12.0), color);
+    job.wrap.max_width = (width - 12.0).max(8.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    if italic
+        && let Some(section) = job.sections.first_mut()
+    {
+        section.format.italics = true;
+    }
+    let galley = painter.layout_job(job);
+    cells.insert(key, galley.clone());
+    order.push_back(key);
+    while cells.len() > CELL_CACHE_CAP {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        cells.remove(&oldest);
+    }
+    galley
+}
+
+/// Paints the grid for the active tab. Returns a status message when the
+/// selection changed.
+fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
+    let TableTab {
+        id,
+        data,
+        grid,
+        selection,
+        ..
+    } = tab;
+    let id = *id;
+    let Some(data) = data.as_ref() else {
+        return None;
+    };
+    if grid.widths.len() != data.columns().len() {
+        prepare_grid_layout(ui, data, grid);
+    }
+
+    let row_count = data.row_count();
+    let table_w = GRID_ROWNUM_W + grid.col_offsets.last().copied().unwrap_or(0.0);
+    let total_w = table_w.max(ui.available_width());
+    let empty_note_h = if row_count == 0 { 48.0 } else { 0.0 };
+    // shortcut: egui scroll offset is f32; ~1M rows (24M px) still scrolls row-accurately, switch to an own virtual scrollbar beyond that
+    let total_h = GRID_HEADER_H + row_count as f32 * GRID_ROW_H + empty_note_h;
+    let interact_id = ui.scope_id().with(("grid-interact", id));
+    let mut selection_changed = false;
+
+    ScrollArea::both()
+        .auto_shrink([false, false])
+        .id_salt(("grid", id))
+        .show_viewport(ui, |ui, viewport| {
+            let (_, content) =
+                ui.allocate_space(Vec2::new(total_w, total_h.max(GRID_HEADER_H + 24.0)));
+            let origin = content.min;
+            let clip = ui.clip_rect();
+
+            if row_count > 0 {
+                let response = ui.interact(clip, interact_id, Sense::click_and_drag());
+                let hit = |pos: Pos2| -> Option<Selection> {
+                    let body_top = origin.y + GRID_HEADER_H;
+                    if pos.y < body_top || pos.x < origin.x || pos.x > origin.x + table_w {
+                        return None;
+                    }
+                    let row = ((pos.y - body_top) / GRID_ROW_H).floor() as usize;
+                    if row >= row_count {
+                        return None;
+                    }
+                    let local_x = pos.x - origin.x;
+                    if local_x < GRID_ROWNUM_W {
+                        return Some(Selection::Rows {
+                            anchor: row,
+                            focus: row,
+                        });
+                    }
+                    let col = col_index_at(&grid.col_offsets, local_x - GRID_ROWNUM_W)?;
+                    Some(Selection::Cells {
+                        anchor_row: row,
+                        anchor_col: col,
+                        focus_row: row,
+                        focus_col: col,
+                    })
+                };
+
+                if response.drag_started() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        *selection = hit(pos);
+                        selection_changed = true;
+                    }
+                } else if response.dragged() {
+                    if let (Some(pos), Some(current)) =
+                        (ui.input(|i| i.pointer.latest_pos()), *selection)
+                    {
+                        let body_top = origin.y + GRID_HEADER_H;
+                        let row = (((pos.y - body_top) / GRID_ROW_H).floor())
+                            .clamp(0.0, (row_count - 1) as f32)
+                            as usize;
+                        let updated = match current {
+                            Selection::Rows { anchor, .. } => Selection::Rows { anchor, focus: row },
+                            Selection::Cells { anchor_row, anchor_col, .. } => {
+                                let col_count = grid.col_offsets.len().saturating_sub(1);
+                                let local_x = pos.x - origin.x - GRID_ROWNUM_W;
+                                let col = grid
+                                    .col_offsets
+                                    .partition_point(|&offset| offset <= local_x)
+                                    .saturating_sub(1)
+                                    .min(col_count.saturating_sub(1));
+                                Selection::Cells {
+                                    anchor_row,
+                                    anchor_col,
+                                    focus_row: row,
+                                    focus_col: col,
+                                }
+                            }
+                        };
+                        if updated != current {
+                            *selection = Some(updated);
+                            selection_changed = true;
+                        }
+                    }
+                } else if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        let clicked = hit(pos);
+                        *selection = match (clicked, shift, *selection) {
+                            (Some(Selection::Cells { focus_row, focus_col, .. }), true, Some(Selection::Cells { anchor_row, anchor_col, .. })) => {
+                                Some(Selection::Cells { anchor_row, anchor_col, focus_row, focus_col })
+                            }
+                            (Some(Selection::Rows { focus, .. }), true, Some(Selection::Rows { anchor, .. })) => {
+                                Some(Selection::Rows { anchor, focus })
+                            }
+                            (clicked, _, _) => clicked,
+                        };
+                        selection_changed = true;
+                    }
+                }
+            }
+
+            paint_grid_content(
+                ui,
+                origin,
+                viewport,
+                data,
+                grid,
+                *selection,
+                table_w,
+                total_w,
+            );
+        });
+
+    if selection_changed {
+        selection_message(*selection, data.columns())
+    } else {
+        None
+    }
+}
+
+fn selection_message(selection: Option<Selection>, columns: &[ColumnData]) -> Option<String> {
+    match selection {
+        Some(Selection::Cells {
+            focus_row,
+            focus_col,
+            ..
+        }) => {
+            let name = columns
+                .get(focus_col)
+                .map(|c| c.name())
+                .unwrap_or("");
+            Some(format!("Fila {} · columna «{name}»", focus_row + 1))
+        }
+        Some(Selection::Rows { focus, .. }) => Some(format!("Fila {}", focus + 1)),
+        None => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_grid_content(
+    ui: &Ui,
+    origin: Pos2,
+    viewport: Rect,
+    data: &DataSet,
+    grid: &mut GridCache,
+    selection: Option<Selection>,
+    table_w: f32,
+    total_w: f32,
+) {
+    let p = palette();
+    let GridCache {
+        widths,
+        col_offsets,
+        header_galleys,
+        char_w,
+        cells,
+        order,
+    } = grid;
+    let widths: &[f32] = widths.as_slice();
+    let col_offsets: &[f32] = col_offsets.as_slice();
+    let header_galleys: &[Arc<Galley>] = header_galleys.as_slice();
+    let char_w = *char_w;
+    let columns = data.columns();
+    let row_count = data.row_count();
+    let painter = ui.painter();
+    let clip = ui.clip_rect();
+    let body_top = GRID_HEADER_H;
+    let body_screen_top = origin.y + body_top;
+    let body_h = row_count as f32 * GRID_ROW_H;
+    let vis_body_top = body_screen_top.max(clip.top());
+    let vis_body_bottom = (body_screen_top + body_h).min(clip.bottom());
+
+    let (first_col, last_col) = visible_columns(col_offsets, viewport);
+    let (first_row, last_row) = visible_rows(viewport, body_top, row_count);
+
+    let sel_rows = selection.map(|s| s.row_range());
+    let sel_cells = selection.and_then(|s| s.cell_range());
+    let whole_rows = matches!(selection, Some(Selection::Rows { .. }));
+
+    // Row-number strip: one fill + its border for the whole visible body.
+    if vis_body_bottom > vis_body_top {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(origin.x, vis_body_top),
+                Pos2::new(origin.x + GRID_ROWNUM_W, vis_body_bottom),
+            ),
+            CornerRadius::ZERO,
+            p.panel,
+        );
+        painter.vline(
+            origin.x + GRID_ROWNUM_W - 0.5,
+            vis_body_top..=vis_body_bottom,
+            Stroke::new(1.0, p.border_strong),
+        );
+        for col in first_col..last_col {
+            let x = origin.x + GRID_ROWNUM_W + col_offsets[col] + widths[col];
+            painter.vline(
+                x - 0.5,
+                vis_body_top..=vis_body_bottom,
+                Stroke::new(1.0, p.border),
+            );
+        }
+    }
+
+    for row_ix in first_row..last_row {
+        let y = body_screen_top + row_ix as f32 * GRID_ROW_H;
+
+        let gutter_rect =
+            Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(GRID_ROWNUM_W, GRID_ROW_H));
+        let row_touched = sel_rows
+            .map(|(first, last)| row_ix >= first && row_ix <= last)
+            .unwrap_or(false);
+        if row_touched {
+            painter.rect_filled(gutter_rect, CornerRadius::ZERO, p.selected);
+        }
+        if whole_rows && row_touched {
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(table_w, GRID_ROW_H)),
+                CornerRadius::ZERO,
+                p.selected,
+            );
+        } else if let Some((r0, r1, c0, c1)) = sel_cells {
+            if row_ix >= r0 && row_ix <= r1 {
+                let x0 = origin.x + GRID_ROWNUM_W + col_offsets[c0];
+                let x1 = origin.x + GRID_ROWNUM_W + col_offsets[c1] + widths[c1];
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, GRID_ROW_H)),
+                    CornerRadius::ZERO,
+                    p.selected,
+                );
+            }
+        }
+
+        let number = painter.layout_no_wrap((row_ix + 1).to_string(), mono(11.0), p.muted);
+        painter.galley(
+            Pos2::new(
+                origin.x + GRID_ROWNUM_W - 8.0 - number.size().x,
+                y + GRID_ROW_H * 0.5 - number.size().y * 0.5,
+            ),
+            number,
+            p.muted,
+        );
+
+        for col in first_col..last_col {
+            let column = &columns[col];
+            let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
+            let width = widths[col];
+            let galley = cell_galley(painter, cells, order, char_w, data, row_ix, col, width);
+            let size = galley.size();
+            let tx = if column.is_numeric() {
+                x + width - 6.0 - size.x
+            } else {
+                x + 6.0
+            };
+            painter.galley(
+                Pos2::new(tx, y + GRID_ROW_H * 0.5 - size.y * 0.5),
+                galley,
+                p.text,
+            );
+        }
+
+        painter.hline(
+            origin.x..=origin.x + table_w,
+            y + GRID_ROW_H - 0.5,
+            Stroke::new(1.0, p.border),
+        );
+    }
+
+    // Active cell border on top of everything.
+    if let Some(Selection::Cells {
+        focus_row,
+        focus_col,
+        ..
+    }) = selection
+    {
+        if focus_row >= first_row && focus_row < last_row && focus_col >= first_col && focus_col < last_col
+        {
+            let x = origin.x + GRID_ROWNUM_W + col_offsets[focus_col];
+            let y = body_screen_top + focus_row as f32 * GRID_ROW_H;
+            painter.rect_stroke(
+                Rect::from_min_size(Pos2::new(x, y), Vec2::new(widths[focus_col], GRID_ROW_H)),
+                CornerRadius::ZERO,
+                Stroke::new(1.5, p.accent),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    if row_count == 0 {
+        painter.text(
+            Pos2::new(origin.x + GRID_ROWNUM_W + 16.0, body_screen_top + 24.0),
+            Align2::LEFT_CENTER,
+            "Sin filas",
+            font(12.0),
+            p.muted,
+        );
+    }
+
+    // Sticky header painted last so rows scroll underneath it.
+    let header_y = origin.y + viewport.min.y;
+    let header_rect = Rect::from_min_size(
+        Pos2::new(origin.x, header_y),
+        Vec2::new(total_w, GRID_HEADER_H),
+    );
+    let header = painter.with_clip_rect(clip);
+    header.rect_filled(header_rect, CornerRadius::ZERO, p.panel);
+    header.hline(
+        origin.x..=origin.x + table_w,
+        header_y + GRID_HEADER_H - 0.5,
+        Stroke::new(1.0, p.border_strong),
+    );
+    header.vline(
+        origin.x + GRID_ROWNUM_W - 0.5,
+        header_y..=header_y + GRID_HEADER_H,
+        Stroke::new(1.0, p.border_strong),
+    );
+    for col in first_col..last_col {
+        let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
+        if let Some(galley) = header_galleys.get(col) {
+            let ty = header_rect.center().y - galley.size().y * 0.5;
+            header.galley(Pos2::new(x + 6.0, ty), galley.clone(), p.text);
+        }
+        header.vline(
+            x + widths[col] - 0.5,
+            header_y..=header_y + GRID_HEADER_H,
+            Stroke::new(1.0, p.border),
+        );
+    }
+}
+
+#[cfg(test)]
+mod grid_range_tests {
+    use super::*;
+
+    #[test]
+    fn visible_rows_only_covers_the_viewport() {
+        let top = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        assert_eq!(visible_rows(top, GRID_HEADER_H, 200), (0, 25));
+        let scrolled = Rect::from_min_size(Pos2::new(0.0, 1000.0), Vec2::new(800.0, 600.0));
+        assert_eq!(visible_rows(scrolled, GRID_HEADER_H, 200), (40, 67));
+        assert_eq!(visible_rows(scrolled, GRID_HEADER_H, 50), (40, 50));
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 10.0));
+        assert_eq!(visible_rows(tiny, GRID_HEADER_H, 200), (0, 0));
+        assert_eq!(visible_rows(top, GRID_HEADER_H, 0), (0, 0));
+    }
+
+    #[test]
+    fn visible_columns_binary_searches_offsets() {
+        let offsets = [0.0, 100.0, 200.0, 300.0];
+        let no_scroll = Rect::from_min_size(Pos2::ZERO, Vec2::new(GRID_ROWNUM_W + 250.0, 600.0));
+        assert_eq!(visible_columns(&offsets, no_scroll), (0, 3));
+        let scrolled = Rect::from_min_size(
+            Pos2::new(GRID_ROWNUM_W + 100.0, 0.0),
+            Vec2::new(200.0, 600.0),
+        );
+        assert_eq!(visible_columns(&offsets, scrolled), (1, 3));
+        assert_eq!(visible_columns(&[0.0], no_scroll), (0, 0));
+    }
+
+    #[test]
+    fn col_index_maps_x_to_column() {
+        let offsets = [0.0, 100.0, 200.0, 300.0];
+        assert_eq!(col_index_at(&offsets, 0.0), Some(0));
+        assert_eq!(col_index_at(&offsets, 99.9), Some(0));
+        assert_eq!(col_index_at(&offsets, 100.0), Some(1));
+        assert_eq!(col_index_at(&offsets, 299.9), Some(2));
+        assert_eq!(col_index_at(&offsets, 300.0), None);
+        assert_eq!(col_index_at(&offsets, -1.0), None);
+        assert_eq!(col_index_at(&[0.0], 0.0), None);
+    }
+
+    #[test]
+    fn counts_get_thousands_dots() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(200), "200");
+        assert_eq!(format_count(1000), "1.000");
+        assert_eq!(format_count(1_000_000), "1.000.000");
+    }
+}
+
+#[cfg(test)]
+mod million_row_bench {
+    use super::*;
+    use gestor_core::DataSetBuilder;
+    use std::time::Instant;
+
+    /// Run with: cargo test -p gestor-app million_row_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn million_rows_scroll_frame_time() {
+        const ROWS: usize = 1_000_000;
+        const COLS: usize = 12;
+
+        let build_started = Instant::now();
+        let mut builder = DataSetBuilder::new((0..COLS).map(|col| {
+            (
+                format!("columna_{col}"),
+                col % 3 == 0,
+            )
+        }));
+        let mut buf = String::new();
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                match (row + col) % 7 {
+                    0 => builder.push_null(col),
+                    1 | 2 => {
+                        buf.clear();
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut buf,
+                            format_args!("{}", row * 1_000 + col),
+                        );
+                        builder.push_text(col, &buf);
+                    }
+                    3 | 4 => builder.push_text(col, "valor de prueba con texto"),
+                    _ => builder.push_text(col, "otro texto distinto"),
+                }
+            }
+            builder.end_row();
+        }
+        let data = builder.finish();
+        println!(
+            "built {ROWS}x{COLS} dataset in {:.2}s",
+            build_started.elapsed().as_secs_f64()
+        );
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut grid = GridCache::new();
+        let screen = Vec2::new(1180.0, 740.0);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+            ..Default::default()
+        };
+
+        // First frame includes the one-time layout preparation.
+        let prepare_started = Instant::now();
+        let mut out = ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                prepare_grid_layout(ui, &data, &mut grid);
+            });
+        });
+        out.textures_delta.clear();
+        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+        println!(
+            "prepare layout in {:.2} ms",
+            prepare_started.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let table_w = GRID_ROWNUM_W + grid.col_offsets.last().copied().unwrap_or(0.0);
+        let total_w = table_w.max(screen.x);
+        let selection = Some(Selection::Cells {
+            anchor_row: 500_000,
+            anchor_col: 1,
+            focus_row: 500_003,
+            focus_col: 3,
+        });
+
+        for start_row in [0usize, 250_000, 750_000, 999_990] {
+            let scroll_y = start_row as f32 * GRID_ROW_H;
+            let mut times = Vec::new();
+            for frame in 0..12 {
+                let t0 = Instant::now();
+                let mut out = ctx.run_ui(input(), |ui| {
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let rect = ui.available_rect_before_wrap();
+                        let origin = rect.min - Vec2::new(0.0, scroll_y);
+                        let viewport =
+                            Rect::from_min_size(Pos2::new(0.0, scroll_y), rect.size());
+                        paint_grid_content(
+                            ui,
+                            origin,
+                            viewport,
+                            &data,
+                            &mut grid,
+                            selection,
+                            table_w,
+                            total_w,
+                        );
+                    });
+                });
+                out.textures_delta.clear();
+                let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+                if frame >= 2 {
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let avg = times.iter().sum::<f64>() / times.len() as f64;
+            let max = times.iter().cloned().fold(0.0, f64::max);
+            println!("row {start_row:>7}: avg {avg:.2} ms/frame, max {max:.2} ms");
+        }
+    }
+}

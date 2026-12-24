@@ -1,0 +1,15 @@
+[package]
+name = "gestor-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gestor-db"
+path = "src/main.rs"
+
+[dependencies]
+gestor-core = { path = "../gestor-core" }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
+serde_json = { workspace = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

@@ -1,0 +1,189 @@
+//! Result data is stored column-wise in compact byte arenas: a million-row
+//! table costs roughly the size of its text (no per-cell `String`), and any
+//! cell is an O(1) slice lookup.
+
+/// Borrowed view of one cell. `Null` is SQL NULL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellRef<'a> {
+    Null,
+    Data(&'a [u8]),
+}
+
+/// One column: metadata plus the append-only value arena.
+pub struct ColumnData {
+    name: String,
+    numeric: bool,
+    /// Cumulative byte offsets into `bytes`; row r spans `offsets[r]..offsets[r + 1]`.
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+    /// Null bitmap, one bit per row.
+    nulls: Vec<u64>,
+}
+
+impl ColumnData {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.numeric
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub fn cell(&self, row: usize) -> CellRef<'_> {
+        if row >= self.row_count() {
+            return CellRef::Null;
+        }
+        if self.nulls[row / 64] & (1u64 << (row % 64)) != 0 {
+            return CellRef::Null;
+        }
+        let start = self.offsets[row] as usize;
+        let end = self.offsets[row + 1] as usize;
+        CellRef::Data(&self.bytes[start..end])
+    }
+}
+
+pub struct DataSet {
+    columns: Vec<ColumnData>,
+    row_count: usize,
+}
+
+impl DataSet {
+    pub fn columns(&self) -> &[ColumnData] {
+        &self.columns
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    pub fn cell(&self, row: usize, col: usize) -> CellRef<'_> {
+        match self.columns.get(col) {
+            Some(column) => column.cell(row),
+            None => CellRef::Null,
+        }
+    }
+}
+
+/// Appends rows column by column. Every column must receive exactly one push
+/// per row before `end_row`; `finish` checks that invariant in debug builds.
+pub struct DataSetBuilder {
+    columns: Vec<ColumnData>,
+    row_count: usize,
+}
+
+impl DataSetBuilder {
+    pub fn new(columns: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let columns = columns
+            .into_iter()
+            .map(|(name, numeric)| ColumnData {
+                name,
+                numeric,
+                offsets: vec![0],
+                bytes: Vec::new(),
+                nulls: Vec::new(),
+            })
+            .collect();
+        Self {
+            columns,
+            row_count: 0,
+        }
+    }
+
+    pub fn push_null(&mut self, column: usize) {
+        self.push_bytes(column, &[], true);
+    }
+
+    pub fn push_text(&mut self, column: usize, text: &str) {
+        self.push_bytes(column, text.as_bytes(), false);
+    }
+
+    pub fn end_row(&mut self) {
+        self.row_count += 1;
+    }
+
+    pub fn finish(mut self) -> DataSet {
+        let words = self.row_count.div_ceil(64);
+        for column in &mut self.columns {
+            debug_assert_eq!(column.row_count(), self.row_count);
+            if column.nulls.len() < words {
+                column.nulls.resize(words, 0);
+            }
+        }
+        DataSet {
+            columns: self.columns,
+            row_count: self.row_count,
+        }
+    }
+
+    fn push_bytes(&mut self, column: usize, data: &[u8], is_null: bool) {
+        let col = &mut self.columns[column];
+        col.bytes.extend_from_slice(data);
+        col.offsets.push(col.bytes.len() as u32);
+        if is_null {
+            let row = col.offsets.len() - 2;
+            let word = row / 64;
+            if col.nulls.len() <= word {
+                col.nulls.resize(word + 1, 0);
+            }
+            col.nulls[word] |= 1u64 << (row % 64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_text_numbers_and_nulls_by_cell() {
+        let mut builder = DataSetBuilder::new(vec![
+            ("id".to_string(), true),
+            ("nombre".to_string(), false),
+            ("nota".to_string(), false),
+        ]);
+        builder.push_text(0, "1");
+        builder.push_text(1, "Ana");
+        builder.push_null(2);
+        builder.end_row();
+        builder.push_text(0, "2");
+        builder.push_null(1);
+        builder.push_text(2, "hola");
+        builder.end_row();
+        let data = builder.finish();
+
+        assert_eq!(data.row_count(), 2);
+        assert_eq!(data.columns().len(), 3);
+        assert!(data.columns()[0].is_numeric());
+        assert!(!data.columns()[1].is_numeric());
+        assert_eq!(data.cell(0, 0), CellRef::Data(b"1"));
+        assert_eq!(data.cell(0, 1), CellRef::Data(b"Ana"));
+        assert_eq!(data.cell(0, 2), CellRef::Null);
+        assert_eq!(data.cell(1, 1), CellRef::Null);
+        assert_eq!(data.cell(1, 2), CellRef::Data(b"hola"));
+        // Out-of-range reads behave as NULL instead of panicking.
+        assert_eq!(data.cell(99, 0), CellRef::Null);
+        assert_eq!(data.cell(0, 99), CellRef::Null);
+    }
+
+    #[test]
+    fn handles_more_than_one_null_word_of_rows() {
+        let mut builder = DataSetBuilder::new(vec![("n".to_string(), true)]);
+        for row in 0..130 {
+            if row % 3 == 0 {
+                builder.push_null(0);
+            } else {
+                builder.push_text(0, "x");
+            }
+            builder.end_row();
+        }
+        let data = builder.finish();
+        assert_eq!(data.row_count(), 130);
+        assert_eq!(data.cell(0, 0), CellRef::Null);
+        assert_eq!(data.cell(1, 0), CellRef::Data(b"x"));
+        assert_eq!(data.cell(129, 0), CellRef::Null);
+    }
+}
