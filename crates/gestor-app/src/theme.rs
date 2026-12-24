@@ -159,6 +159,9 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.text_edit_width = 140.0;
         s.spacing.window_margin = egui::Margin::same(12);
         s.spacing.menu_margin = egui::Margin::same(4);
+        // Zero every egui animation: hovers, popups, scrollbars and widget
+        // state changes must apply on the same frame.
+        s.animation_time = 0.0;
         // Snappy, classic wheel scroll: no animated glide.
         s.scroll_animation = egui::style::ScrollAnimation::none();
         // No edge fade gradients over scrolled content: they washed out the

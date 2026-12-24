@@ -1951,25 +1951,21 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                     })
                 };
 
-                // Select on press (not on release) so the grid reacts like a native
-                // control; shift-click extends from the existing anchor.
-                if response.is_pointer_button_down_on()
-                    && ui.input(|i| i.pointer.primary_pressed())
-                {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let shift = ui.input(|i| i.modifiers.shift);
-                        *selection = clicked_selection(*selection, shift, hit(pos));
-                        selection_changed = true;
-                    }
-                }
-
-                if response.drag_started() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        *selection = hit(pos);
-                        selection_changed = true;
-                    }
-                } else if response.dragged() {
-                    if let (Some(pos), Some(current)) =
+                // Selection follows the pointer from the press frame on: no release
+                // wait and no egui drag-distance threshold. Pressing selects the cell
+                // or row under the cursor; every later frame while the primary button
+                // stays down extends the range from that anchor.
+                let (primary_down, primary_pressed) = ui.input(|i| {
+                    (i.pointer.primary_down(), i.pointer.primary_pressed())
+                });
+                if response.is_pointer_button_down_on() && primary_down {
+                    if primary_pressed {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            *selection = clicked_selection(*selection, shift, hit(pos));
+                            selection_changed = true;
+                        }
+                    } else if let (Some(pos), Some(current)) =
                         (ui.input(|i| i.pointer.latest_pos()), *selection)
                     {
                         let body_top = origin.y + GRID_HEADER_H;
@@ -2748,6 +2744,52 @@ mod pinned_gutter_tests {
                 "bounced back from bottom edge: {}",
                 tab.scroll.y
             );
+        }
+    }
+
+    #[test]
+    fn drag_extends_selection_before_egui_drag_threshold() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(20);
+        let pointer = Pos2::new(300.0, 220.0);
+        let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+        let col0_right = GRID_ROWNUM_W + tab.grid.widths[0];
+        let press_pos = Pos2::new(col0_right - 2.0, 60.0);
+        let _ = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(press_pos),
+                egui::Event::PointerButton {
+                    pos: press_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        match tab.selection {
+            Some(Selection::Cells {
+                anchor_col,
+                focus_col,
+                ..
+            }) => assert_eq!((anchor_col, focus_col), (0, 0)),
+            other => panic!("press should select a cell, got {other:?}"),
+        }
+        // 4 pt move across the column boundary, below egui's 6 pt click/drag threshold.
+        let move_pos = Pos2::new(col0_right + 2.0, 60.0);
+        let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(move_pos)]);
+        match tab.selection {
+            Some(Selection::Cells {
+                anchor_col,
+                focus_col,
+                ..
+            }) => {
+                assert_eq!(anchor_col, 0);
+                assert_eq!(focus_col, 1, "range should extend without drag threshold");
+            }
+            other => panic!("held drag should extend the selection, got {other:?}"),
         }
     }
 
