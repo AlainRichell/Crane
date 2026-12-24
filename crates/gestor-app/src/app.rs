@@ -2224,11 +2224,7 @@ fn paint_grid_content(
         header_bottom - 0.5,
         Stroke::new(1.0, p.border_strong),
     );
-    header.vline(
-        pinned_right - 0.5,
-        header_top..=header_bottom,
-        Stroke::new(1.0, p.border_strong),
-    );
+    // No right border on the empty row-number header cell (only the body gutter keeps it).
 }
 
 #[cfg(test)]
