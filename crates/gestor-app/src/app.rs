@@ -2228,6 +2228,36 @@ fn paint_grid_content(
         );
     }
 
+    // Cell under the pointer gets the same accent outline as a selected cell but
+    // no fill; clicking it turns it into the real (blue-filled) selection.
+    if row_count > 0 && ui.rect_contains_pointer(clip) {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            if pos.y >= body_screen_top
+                && pos.y < body_screen_top + body_h
+                && pos.x >= pinned_right
+            {
+                if let Some(col) = col_index_at(col_offsets, pos.x - origin.x - GRID_ROWNUM_W) {
+                    let row = ((pos.y - body_screen_top) / GRID_ROW_H).floor() as usize;
+                    if row < row_count {
+                        let rect = Rect::from_min_size(
+                            Pos2::new(
+                                origin.x + GRID_ROWNUM_W + col_offsets[col],
+                                body_screen_top + row as f32 * GRID_ROW_H,
+                            ),
+                            Vec2::new(widths[col], GRID_ROW_H),
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::ZERO,
+                            Stroke::new(1.5, p.accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Active cell border on top of everything.
     if let Some(Selection::Cells {
         focus_row,
@@ -2612,6 +2642,57 @@ mod pinned_gutter_tests {
                 "ppp {ppp}: row-number gutter jittered horizontally: {gutter_x:?}"
             );
         }
+    }
+
+    #[test]
+    fn hover_outlines_cell_without_selecting_or_filling() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let p = palette();
+        let mut tab = sample_tab(20);
+        let pointer = Pos2::new(300.0, 220.0);
+        let out = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+        assert!(tab.selection.is_none(), "hover must not select");
+        let rects: Vec<&egui::epaint::RectShape> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rects.iter().any(|r| {
+                r.fill == Color32::TRANSPARENT
+                    && r.stroke.color == p.accent
+                    && (r.stroke.width - 1.5).abs() < 0.01
+                    && (r.rect.height() - GRID_ROW_H).abs() < 0.01
+            }),
+            "hover outline (accent stroke, no fill) should be painted"
+        );
+        assert!(
+            !rects.iter().any(|r| r.fill == p.selected),
+            "hover must not paint the blue selection fill"
+        );
+        // Pressing turns the hovered cell into the real selection: blue fill appears.
+        let out = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(matches!(tab.selection, Some(Selection::Cells { .. })));
+        assert!(
+            out.shapes.iter().any(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == p.selected)),
+            "pressing should paint the blue selection fill"
+        );
     }
 
     #[test]
