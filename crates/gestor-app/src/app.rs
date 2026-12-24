@@ -2219,12 +2219,13 @@ fn paint_grid_content(
             Stroke::new(1.0, p.border),
         );
     }
+    // The empty row-number header cell has no right nor bottom border; the header's
+    // bottom rule starts at the first data column.
     header.hline(
-        origin.x..=origin.x + table_w,
+        pinned_right..=origin.x + table_w,
         header_bottom - 0.5,
         Stroke::new(1.0, p.border_strong),
     );
-    // No right border on the empty row-number header cell (only the body gutter keeps it).
 }
 
 #[cfg(test)]
