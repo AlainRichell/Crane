@@ -1044,6 +1044,15 @@ impl App {
                     p.panel
                 };
                 painter.rect_filled(tab_rect, CornerRadius::ZERO, bg);
+                if !active {
+                    // The tab fill covered the strip's bottom rule; restore it so only
+                    // the active tab merges with the grid header band below.
+                    painter.hline(
+                        tab_rect.min.x..=tab_rect.max.x,
+                        tab_rect.max.y - 0.5,
+                        Stroke::new(1.0, p.border),
+                    );
+                }
                 if active {
                     painter.rect_filled(
                         Rect::from_min_size(tab_rect.min, Vec2::new(tab_rect.width(), 2.0)),
