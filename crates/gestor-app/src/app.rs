@@ -1888,10 +1888,21 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
     // smooths every discrete wheel notch over ~0.1 s, which feels laggy on a data
     // grid. Move the offset in the same frame and keep ScrollArea's wheel off.
     let grid_rect = ui.available_rect_before_wrap();
+    let content_size = Vec2::new(total_w, total_h.max(GRID_HEADER_H + 24.0));
+    let max_offset = Vec2::new(
+        (content_size.x - grid_rect.width()).max(0.0),
+        (content_size.y - grid_rect.height()).max(0.0),
+    );
     if ui.rect_contains_pointer(grid_rect) {
         let wheel = grid_wheel_delta(ui, grid_rect.height());
         if wheel != Vec2::ZERO {
-            *scroll -= wheel;
+            // Clamp here: feeding an out-of-range offset to ScrollArea would trip
+            // its rubber-band spring and coast back into the content (bounce).
+            let next = *scroll - wheel;
+            *scroll = Vec2::new(
+                next.x.clamp(0.0, max_offset.x),
+                next.y.clamp(0.0, max_offset.y),
+            );
         }
         // egui still smooths wheel notches into smooth_scroll_delta; the grid does
         // not consume it, so drop it to keep other scroll areas from picking it up.
@@ -2683,6 +2694,60 @@ mod pinned_gutter_tests {
                 }
             }
             assert!(checked >= 10);
+        }
+    }
+
+    #[test]
+    fn wheel_scroll_stops_hard_at_the_edges_without_bounce() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(80);
+        let pointer = Pos2::new(300.0, 220.0);
+        let line_wheel = |delta: Vec2| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+        // Content is 27 + 80 * 24 = 1947 pt tall on a 400 pt viewport.
+        let max_y = GRID_HEADER_H + 80.0 * GRID_ROW_H - 400.0;
+        // Scrolling up at the top stays at 0, now and on the following frames.
+        let _ = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                line_wheel(Vec2::new(0.0, 5.0)),
+            ],
+        );
+        assert_eq!(tab.scroll.y, 0.0, "top edge overscrolled: {}", tab.scroll.y);
+        for _ in 0..8 {
+            let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+            assert_eq!(tab.scroll.y, 0.0, "bounced at top edge: {}", tab.scroll.y);
+        }
+        // Scrolling far past the bottom clamps exactly to max_y and stays there.
+        let _ = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                line_wheel(Vec2::new(0.0, -40.0)),
+            ],
+        );
+        assert!(
+            (tab.scroll.y - max_y).abs() < 0.01,
+            "bottom edge should clamp to {max_y}, got {}",
+            tab.scroll.y
+        );
+        for _ in 0..8 {
+            let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+            assert!(
+                (tab.scroll.y - max_y).abs() < 0.01,
+                "bounced back from bottom edge: {}",
+                tab.scroll.y
+            );
         }
     }
 

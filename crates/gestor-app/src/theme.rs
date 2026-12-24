@@ -164,6 +164,8 @@ pub fn install(ctx: &egui::Context) {
         // No edge fade gradients over scrolled content: they washed out the
         // pinned row-number gutter and the grid header while scrolling.
         s.spacing.scroll.fade.strength = 0.0;
+        // Hard stop at the scroll limits: no rubber-band overscroll/bounce.
+        s.spacing.scroll.kinetic.rubber_band = false;
         s.text_styles
             .insert(egui::TextStyle::Body, font(12.5));
         s.text_styles
