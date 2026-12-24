@@ -26,6 +26,8 @@ const GRID_ROWNUM_W: f32 = 46.0;
 const PREVIEW_LIMIT: u32 = 200;
 const CELL_CACHE_CAP: usize = 8192;
 const WIDTH_SAMPLE_ROWS: usize = 200;
+/// Points scrolled per mouse-wheel notch (3 rows, like native grids).
+const WHEEL_SCROLL_STEP: f32 = 3.0 * GRID_ROW_H;
 
 enum SidebarAction {
     New,
@@ -244,6 +246,9 @@ struct TableTab {
     data: Option<DataSet>,
     grid: GridCache,
     selection: Option<Selection>,
+    /// Grid scroll offset in points; drives `ScrollArea::scroll_offset` so wheel
+    /// notches apply in the same frame instead of egui's smoothed glide.
+    scroll: Vec2,
     builder: BuilderState,
 }
 
@@ -387,6 +392,7 @@ impl App {
                             tab.data = Some(table.data);
                             tab.grid.reset();
                             tab.selection = None;
+                            tab.scroll = Vec2::ZERO;
                             tab.state = TabState::Ready;
                             self.status = summary;
                         }
@@ -563,6 +569,7 @@ impl App {
             data: None,
             grid: GridCache::new(),
             selection: None,
+            scroll: Vec2::ZERO,
             builder: BuilderState::new(),
         });
         self.active_tab = Some(tab_id);
@@ -1857,6 +1864,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
         data,
         grid,
         selection,
+        scroll,
         ..
     } = tab;
     let id = *id;
@@ -1876,8 +1884,27 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
     let interact_id = ui.scope_id().with(("grid-interact", id));
     let mut selection_changed = false;
 
-    ScrollArea::both()
+    // Wheel scrolling is applied here instead of by ScrollArea: egui's WheelState
+    // smooths every discrete wheel notch over ~0.1 s, which feels laggy on a data
+    // grid. Move the offset in the same frame and keep ScrollArea's wheel off.
+    let grid_rect = ui.available_rect_before_wrap();
+    if ui.rect_contains_pointer(grid_rect) {
+        let wheel = grid_wheel_delta(ui, grid_rect.height());
+        if wheel != Vec2::ZERO {
+            *scroll -= wheel;
+        }
+        // egui still smooths wheel notches into smooth_scroll_delta; the grid does
+        // not consume it, so drop it to keep other scroll areas from picking it up.
+        ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    }
+
+    let out = ScrollArea::both()
         .auto_shrink([false, false])
+        .scroll_source(egui::scroll_area::ScrollSource {
+            mouse_wheel: false,
+            ..Default::default()
+        })
+        .scroll_offset(*scroll)
         .id_salt(("grid", id))
         .show_viewport(ui, |ui, viewport| {
             let (_, content) =
@@ -1912,6 +1939,18 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                         focus_col: col,
                     })
                 };
+
+                // Select on press (not on release) so the grid reacts like a native
+                // control; shift-click extends from the existing anchor.
+                if response.is_pointer_button_down_on()
+                    && ui.input(|i| i.pointer.primary_pressed())
+                {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        *selection = clicked_selection(*selection, shift, hit(pos));
+                        selection_changed = true;
+                    }
+                }
 
                 if response.drag_started() {
                     if let Some(pos) = response.interact_pointer_pos() {
@@ -1952,16 +1991,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                 } else if response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let shift = ui.input(|i| i.modifiers.shift);
-                        let clicked = hit(pos);
-                        *selection = match (clicked, shift, *selection) {
-                            (Some(Selection::Cells { focus_row, focus_col, .. }), true, Some(Selection::Cells { anchor_row, anchor_col, .. })) => {
-                                Some(Selection::Cells { anchor_row, anchor_col, focus_row, focus_col })
-                            }
-                            (Some(Selection::Rows { focus, .. }), true, Some(Selection::Rows { anchor, .. })) => {
-                                Some(Selection::Rows { anchor, focus })
-                            }
-                            (clicked, _, _) => clicked,
-                        };
+                        *selection = clicked_selection(*selection, shift, hit(pos));
                         selection_changed = true;
                     }
                 }
@@ -1978,11 +2008,78 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                 total_w,
             );
         });
+    *scroll = out.state.clamped_offset();
 
     if selection_changed {
         selection_message(*selection, data.columns())
     } else {
         None
+    }
+}
+
+/// Mouse-wheel delta in content space (positive = content moves down/right), read
+/// straight from this frame's raw events: line notches jump `WHEEL_SCROLL_STEP`
+/// points, trackpad point deltas pass through, page deltas jump one viewport.
+fn grid_wheel_delta(ui: &Ui, viewport_height: f32) -> Vec2 {
+    ui.input(|i| {
+        let mut delta = Vec2::ZERO;
+        for event in &i.raw.events {
+            let egui::Event::MouseWheel {
+                unit,
+                delta: d,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let mut step = match unit {
+                egui::MouseWheelUnit::Line => *d * WHEEL_SCROLL_STEP,
+                egui::MouseWheelUnit::Point => *d,
+                egui::MouseWheelUnit::Page => *d * viewport_height,
+            };
+            let horizontal = modifiers.shift && !modifiers.alt;
+            let vertical = modifiers.alt && !modifiers.shift;
+            if horizontal {
+                step = Vec2::new(step.x + step.y, 0.0);
+            } else if vertical {
+                step = Vec2::new(0.0, step.x + step.y);
+            }
+            delta += step;
+        }
+        delta
+    })
+}
+
+/// Next selection after a click at `clicked`, honouring shift-extend.
+fn clicked_selection(
+    current: Option<Selection>,
+    shift: bool,
+    clicked: Option<Selection>,
+) -> Option<Selection> {
+    match (clicked, shift, current) {
+        (
+            Some(Selection::Cells {
+                focus_row,
+                focus_col,
+                ..
+            }),
+            true,
+            Some(Selection::Cells {
+                anchor_row,
+                anchor_col,
+                ..
+            }),
+        ) => Some(Selection::Cells {
+            anchor_row,
+            anchor_col,
+            focus_row,
+            focus_col,
+        }),
+        (Some(Selection::Rows { focus, .. }), true, Some(Selection::Rows { anchor, .. })) => {
+            Some(Selection::Rows { anchor, focus })
+        }
+        (clicked, _, _) => clicked,
     }
 }
 
@@ -2425,6 +2522,7 @@ mod pinned_gutter_tests {
             data: Some(builder.finish()),
             grid: GridCache::new(),
             selection: None,
+            scroll: Vec2::ZERO,
             builder: BuilderState::new(),
         }
     }
@@ -2587,8 +2685,89 @@ mod pinned_gutter_tests {
             assert!(checked >= 10);
         }
     }
-}
 
+    #[test]
+    fn press_selects_a_cell_before_the_button_is_released() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(20);
+        let pointer = Pos2::new(300.0, 220.0);
+        let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+        let _ = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(tab.selection, Some(Selection::Cells { .. })),
+            "press should select a cell immediately, got {:?}",
+            tab.selection
+        );
+    }
+
+    #[test]
+    fn wheel_notch_scrolls_in_the_same_frame_without_residual_glide() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(80);
+        let pointer = Pos2::new(300.0, 220.0);
+        let line_wheel = |delta: Vec2, modifiers: egui::Modifiers| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        };
+        let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+        let _ = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                line_wheel(Vec2::new(0.0, -1.0), egui::Modifiers::NONE),
+            ],
+        );
+        let after_one = tab.scroll.y;
+        assert!(
+            (after_one - WHEEL_SCROLL_STEP).abs() < 0.01,
+            "one wheel notch should jump {WHEEL_SCROLL_STEP} pt in the same frame, moved {after_one}"
+        );
+        for _ in 0..6 {
+            let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
+            assert!(
+                (tab.scroll.y - after_one).abs() < 0.01,
+                "wheel scroll kept gliding after the notch: {}",
+                tab.scroll.y
+            );
+        }
+        let _ = run_frame(
+            &ctx,
+            &mut tab,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                line_wheel(Vec2::new(0.0, -1.0), egui::Modifiers::SHIFT),
+            ],
+        );
+        assert!(
+            (tab.scroll.x - WHEEL_SCROLL_STEP).abs() < 0.01,
+            "shift+wheel should jump {WHEEL_SCROLL_STEP} pt horizontally, moved {}",
+            tab.scroll.x
+        );
+        assert!(
+            (tab.scroll.y - after_one).abs() < 0.01,
+            "shift+wheel must not scroll vertically"
+        );
+    }
+
+}
 
 #[cfg(test)]
 mod tab_strip_gap_test {
@@ -2612,6 +2791,7 @@ mod tab_strip_gap_test {
             data: Some(builder.finish()),
             grid: GridCache::new(),
             selection: None,
+            scroll: Vec2::ZERO,
             builder: BuilderState::new(),
         };
         let input = egui::RawInput {
@@ -2655,5 +2835,148 @@ mod tab_strip_gap_test {
             "header band starts at {} instead of 28 (tab strip bottom)",
             header.min.y
         );
+    }
+}
+
+
+#[cfg(test)]
+mod full_frame_bench {
+    use super::*;
+    use gestor_core::DataSetBuilder;
+    use std::time::Instant;
+
+    fn make_app(ctx: egui::Context, tab: TableTab) -> App {
+        let (event_tx, event_rx) = channel();
+        App {
+            ctx,
+            connections: Vec::new(),
+            selected: None,
+            dialog: None,
+            connect_dialog: None,
+            status: "Listo".into(),
+            event_tx,
+            event_rx,
+            workers: HashMap::new(),
+            sessions: HashMap::new(),
+            passwords: HashMap::new(),
+            conn_state: HashMap::new(),
+            expanded_conns: HashSet::new(),
+            trees: HashMap::new(),
+            tabs: vec![tab],
+            active_tab: Some(1),
+            next_tab_id: 2,
+        }
+    }
+
+    fn make_tab(rows: usize, cols: usize) -> TableTab {
+        let mut builder = DataSetBuilder::new(
+            (0..cols).map(|c| (format!("columna_{c}"), c % 3 == 0)),
+        );
+        for row in 0..rows {
+            for col in 0..cols {
+                builder.push_text(col, &format!("valor {row}-{col} con texto"));
+            }
+            builder.end_row();
+        }
+        TableTab {
+            id: 1,
+            conn_id: 1,
+            database: "db".into(),
+            table: "t".into(),
+            state: TabState::Ready,
+            pending: false,
+            data: Some(builder.finish()),
+            grid: GridCache::new(),
+            selection: None,
+            scroll: Vec2::ZERO,
+            builder: BuilderState::new(),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn full_ui_frame_bench() {
+        for (rows, cols) in [(200usize, 8usize), (200, 40), (50_000, 8)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = make_app(ctx.clone(), make_tab(rows, cols));
+            let screen = Vec2::new(1180.0, 740.0);
+            let mut idle = Vec::new();
+            let mut scroll = Vec::new();
+            let mut click = Vec::new();
+            for frame in 0..70 {
+                let mut events: Vec<egui::Event> = Vec::new();
+                if frame >= 2 {
+                    events.push(egui::Event::PointerMoved(Pos2::new(420.0, 260.0)));
+                }
+                if frame == 10 || frame == 30 {
+                    events.push(egui::Event::PointerButton {
+                        pos: Pos2::new(420.0, 260.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                if frame == 11 || frame == 31 {
+                    events.push(egui::Event::PointerButton {
+                        pos: Pos2::new(420.0, 260.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                if (40..52).contains(&frame) {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                    events,
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.toolbar(ui);
+                    app.status_bar(ui);
+                    app.sidebar(ui);
+                    app.editor(ui);
+                });
+                out.textures_delta.clear();
+                let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let verts: usize = prims
+                    .iter()
+                    .map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                if frame == 60 {
+                    println!(
+                        "rows={rows} cols={cols}: verts/frame={} selection={:?} scroll_y={:.1}",
+                        verts, app.tabs[0].selection, app.tabs[0].scroll.y
+                    );
+                }
+                if (40..52).contains(&frame) {
+                    scroll.push(ms);
+                } else if frame == 10 || frame == 11 || frame == 30 || frame == 31 {
+                    click.push(ms);
+                } else if frame >= 3 {
+                    idle.push(ms);
+                }
+            }
+            let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
+            println!(
+                "rows={rows} cols={cols}: idle avg {:.2} max {:.2} | click avg {:.2} max {:.2} | wheel avg {:.2} max {:.2} ms",
+                avg(&idle), max(&idle), avg(&click), max(&click), avg(&scroll), max(&scroll)
+            );
+            // how much the wheel moved the scroll offset over the 12 wheel frames
+        }
     }
 }
