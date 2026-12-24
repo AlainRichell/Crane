@@ -921,8 +921,13 @@ impl App {
                 if self.tabs.is_empty() {
                     self.empty_workspace(ui);
                 } else {
-                    self.tab_strip(ui);
-                    self.tab_body(ui);
+                    ui.scope(|ui| {
+                        // The default 4 px item spacing left a white strip of panel
+                        // background between the tab strip and the grid header.
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        self.tab_strip(ui);
+                        self.tab_body(ui);
+                    });
                 }
             });
     }
@@ -2574,5 +2579,74 @@ mod pinned_gutter_tests {
             }
             assert!(checked >= 10);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tab_strip_gap_test {
+    use super::*;
+    use gestor_core::DataSetBuilder;
+
+    #[test]
+    fn grid_header_starts_right_below_the_tab_strip() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut builder = DataSetBuilder::new([("Archivo".to_string(), true)]);
+        builder.push_text(0, "1");
+        builder.end_row();
+        let mut tab = TableTab {
+            id: 1,
+            conn_id: 1,
+            database: "db".into(),
+            table: "ARCHIVO".into(),
+            state: TabState::Ready,
+            pending: false,
+            data: Some(builder.finish()),
+            grid: GridCache::new(),
+            selection: None,
+            builder: BuilderState::new(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = palette();
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::NONE.fill(p.surface))
+                .show(ui, |ui| {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let (bar, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 28.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar, CornerRadius::ZERO, p.panel);
+                        let _ = paint_grid(ui, &mut tab);
+                    });
+                });
+        });
+        out.textures_delta.clear();
+        let p = palette();
+        let header = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == p.panel
+                        && r.rect.width() >= 599.0
+                        && (r.rect.height() - GRID_HEADER_H).abs() < 0.01 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("header band rect should be painted");
+        assert!(
+            (header.min.y - 28.0).abs() < 0.01,
+            "header band starts at {} instead of 28 (tab strip bottom)",
+            header.min.y
+        );
     }
 }
