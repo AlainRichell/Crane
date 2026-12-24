@@ -1875,23 +1875,23 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
 
             if row_count > 0 {
                 let response = ui.interact(clip, interact_id, Sense::click_and_drag());
+                let pinned_x = origin.x + viewport.min.x;
                 let hit = |pos: Pos2| -> Option<Selection> {
                     let body_top = origin.y + GRID_HEADER_H;
-                    if pos.y < body_top || pos.x < origin.x || pos.x > origin.x + table_w {
+                    if pos.y < body_top || pos.x < pinned_x || pos.x > origin.x + table_w {
                         return None;
                     }
                     let row = ((pos.y - body_top) / GRID_ROW_H).floor() as usize;
                     if row >= row_count {
                         return None;
                     }
-                    let local_x = pos.x - origin.x;
-                    if local_x < GRID_ROWNUM_W {
+                    if pos.x < pinned_x + GRID_ROWNUM_W {
                         return Some(Selection::Rows {
                             anchor: row,
                             focus: row,
                         });
                     }
-                    let col = col_index_at(&grid.col_offsets, local_x - GRID_ROWNUM_W)?;
+                    let col = col_index_at(&grid.col_offsets, pos.x - origin.x - GRID_ROWNUM_W)?;
                     Some(Selection::Cells {
                         anchor_row: row,
                         anchor_col: col,
@@ -2031,22 +2031,11 @@ fn paint_grid_content(
     let sel_rows = selection.map(|s| s.row_range());
     let sel_cells = selection.and_then(|s| s.cell_range());
     let whole_rows = matches!(selection, Some(Selection::Rows { .. }));
+    let pinned_x = origin.x + viewport.min.x;
 
-    // Row-number strip: one fill + its border for the whole visible body.
+    // Column separators for the visible body; the row-number gutter is painted
+    // later, pinned to the left edge of the viewport.
     if vis_body_bottom > vis_body_top {
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(origin.x, vis_body_top),
-                Pos2::new(origin.x + GRID_ROWNUM_W, vis_body_bottom),
-            ),
-            CornerRadius::ZERO,
-            p.panel,
-        );
-        painter.vline(
-            origin.x + GRID_ROWNUM_W - 0.5,
-            vis_body_top..=vis_body_bottom,
-            Stroke::new(1.0, p.border_strong),
-        );
         for col in first_col..last_col {
             let x = origin.x + GRID_ROWNUM_W + col_offsets[col] + widths[col];
             painter.vline(
@@ -2060,14 +2049,9 @@ fn paint_grid_content(
     for row_ix in first_row..last_row {
         let y = body_screen_top + row_ix as f32 * GRID_ROW_H;
 
-        let gutter_rect =
-            Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(GRID_ROWNUM_W, GRID_ROW_H));
         let row_touched = sel_rows
             .map(|(first, last)| row_ix >= first && row_ix <= last)
             .unwrap_or(false);
-        if row_touched {
-            painter.rect_filled(gutter_rect, CornerRadius::ZERO, p.selected);
-        }
         if whole_rows && row_touched {
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(table_w, GRID_ROW_H)),
@@ -2085,16 +2069,6 @@ fn paint_grid_content(
                 );
             }
         }
-
-        let number = painter.layout_no_wrap((row_ix + 1).to_string(), mono(11.0), p.muted);
-        painter.galley(
-            Pos2::new(
-                origin.x + GRID_ROWNUM_W - 8.0 - number.size().x,
-                y + GRID_ROW_H * 0.5 - number.size().y * 0.5,
-            ),
-            number,
-            p.muted,
-        );
 
         for col in first_col..last_col {
             let column = &columns[col];
@@ -2141,9 +2115,52 @@ fn paint_grid_content(
         }
     }
 
+    // Row-number gutter, pinned to the left edge of the viewport so horizontal
+    // scrolling never hides it.
+    let gutter_rect = Rect::from_min_max(
+        Pos2::new(pinned_x, clip.top()),
+        Pos2::new(pinned_x + GRID_ROWNUM_W, clip.bottom()),
+    );
+    painter.rect_filled(gutter_rect, CornerRadius::ZERO, p.panel);
+    for row_ix in first_row..last_row {
+        let y = body_screen_top + row_ix as f32 * GRID_ROW_H;
+        let row_touched = sel_rows
+            .map(|(first, last)| row_ix >= first && row_ix <= last)
+            .unwrap_or(false);
+        if row_touched {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(pinned_x, y),
+                    Vec2::new(GRID_ROWNUM_W, GRID_ROW_H),
+                ),
+                CornerRadius::ZERO,
+                p.selected,
+            );
+        }
+        let number = painter.layout_no_wrap((row_ix + 1).to_string(), mono(11.0), p.muted);
+        painter.galley(
+            Pos2::new(
+                pinned_x + GRID_ROWNUM_W - 8.0 - number.size().x,
+                y + GRID_ROW_H * 0.5 - number.size().y * 0.5,
+            ),
+            number,
+            p.muted,
+        );
+        painter.hline(
+            pinned_x..=pinned_x + GRID_ROWNUM_W,
+            y + GRID_ROW_H - 0.5,
+            Stroke::new(1.0, p.border),
+        );
+    }
+    painter.vline(
+        pinned_x + GRID_ROWNUM_W - 0.5,
+        vis_body_top..=vis_body_bottom,
+        Stroke::new(1.0, p.border_strong),
+    );
+
     if row_count == 0 {
         painter.text(
-            Pos2::new(origin.x + GRID_ROWNUM_W + 16.0, body_screen_top + 24.0),
+            Pos2::new(pinned_x + GRID_ROWNUM_W + 16.0, body_screen_top + 24.0),
             Align2::LEFT_CENTER,
             "Sin filas",
             font(12.0),
@@ -2151,7 +2168,8 @@ fn paint_grid_content(
         );
     }
 
-    // Sticky header painted last so rows scroll underneath it.
+    // Sticky header painted last so rows scroll underneath it. Column headers
+    // are clipped to the right of the pinned gutter.
     let header_y = origin.y + viewport.min.y;
     let header_rect = Rect::from_min_size(
         Pos2::new(origin.x, header_y),
@@ -2159,28 +2177,32 @@ fn paint_grid_content(
     );
     let header = painter.with_clip_rect(clip);
     header.rect_filled(header_rect, CornerRadius::ZERO, p.panel);
+    let header_data = painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(pinned_x + GRID_ROWNUM_W, header_y),
+        Pos2::new(clip.right(), header_y + GRID_HEADER_H),
+    ));
+    for col in first_col..last_col {
+        let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
+        if let Some(galley) = header_galleys.get(col) {
+            let ty = header_rect.center().y - galley.size().y * 0.5;
+            header_data.galley(Pos2::new(x + 6.0, ty), galley.clone(), p.text);
+        }
+        header_data.vline(
+            x + widths[col] - 0.5,
+            header_y..=header_y + GRID_HEADER_H,
+            Stroke::new(1.0, p.border),
+        );
+    }
     header.hline(
         origin.x..=origin.x + table_w,
         header_y + GRID_HEADER_H - 0.5,
         Stroke::new(1.0, p.border_strong),
     );
     header.vline(
-        origin.x + GRID_ROWNUM_W - 0.5,
+        pinned_x + GRID_ROWNUM_W - 0.5,
         header_y..=header_y + GRID_HEADER_H,
         Stroke::new(1.0, p.border_strong),
     );
-    for col in first_col..last_col {
-        let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
-        if let Some(galley) = header_galleys.get(col) {
-            let ty = header_rect.center().y - galley.size().y * 0.5;
-            header.galley(Pos2::new(x + 6.0, ty), galley.clone(), p.text);
-        }
-        header.vline(
-            x + widths[col] - 0.5,
-            header_y..=header_y + GRID_HEADER_H,
-            Stroke::new(1.0, p.border),
-        );
-    }
 }
 
 #[cfg(test)]
