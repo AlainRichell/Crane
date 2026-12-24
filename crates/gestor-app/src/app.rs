@@ -1875,7 +1875,8 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
 
             if row_count > 0 {
                 let response = ui.interact(clip, interact_id, Sense::click_and_drag());
-                let pinned_x = origin.x + viewport.min.x;
+                let (pinned_x, pinned_right) =
+                    pinned_gutter_edges(clip.left(), ui.pixels_per_point());
                 let hit = |pos: Pos2| -> Option<Selection> {
                     let body_top = origin.y + GRID_HEADER_H;
                     if pos.y < body_top || pos.x < pinned_x || pos.x > origin.x + table_w {
@@ -1885,7 +1886,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                     if row >= row_count {
                         return None;
                     }
-                    if pos.x < pinned_x + GRID_ROWNUM_W {
+                    if pos.x < pinned_right {
                         return Some(Selection::Rows {
                             anchor: row,
                             focus: row,
@@ -1992,6 +1993,19 @@ fn selection_message(selection: Option<Selection>, columns: &[ColumnData]) -> Op
 }
 
 #[allow(clippy::too_many_arguments)]
+fn snap_to_pixels(value: f32, pixels_per_point: f32) -> f32 {
+    (value * pixels_per_point).round() / pixels_per_point
+}
+
+/// Screen-space left/right edges of the pinned row-number gutter. Anchored to the
+/// viewport's left edge (not the scroll-shifted content origin) and snapped to the
+/// physical pixel grid so it stays still while scrolling.
+fn pinned_gutter_edges(viewport_left: f32, pixels_per_point: f32) -> (f32, f32) {
+    let left = snap_to_pixels(viewport_left, pixels_per_point);
+    let right = snap_to_pixels(viewport_left + GRID_ROWNUM_W, pixels_per_point);
+    (left, right)
+}
+
 fn paint_grid_content(
     ui: &Ui,
     origin: Pos2,
@@ -2019,6 +2033,10 @@ fn paint_grid_content(
     let row_count = data.row_count();
     let painter = ui.painter();
     let clip = ui.clip_rect();
+    let ppp = painter.pixels_per_point();
+    let (pinned_x, pinned_right) = pinned_gutter_edges(clip.left(), ppp);
+    let gutter_left = pinned_x.min(clip.left());
+    let header_y = snap_to_pixels(clip.top(), ppp);
     let body_top = GRID_HEADER_H;
     let body_screen_top = origin.y + body_top;
     let body_h = row_count as f32 * GRID_ROW_H;
@@ -2031,7 +2049,6 @@ fn paint_grid_content(
     let sel_rows = selection.map(|s| s.row_range());
     let sel_cells = selection.and_then(|s| s.cell_range());
     let whole_rows = matches!(selection, Some(Selection::Rows { .. }));
-    let pinned_x = origin.x + viewport.min.x;
 
     // Column separators for the visible body; the row-number gutter is painted
     // later, pinned to the left edge of the viewport.
@@ -2116,12 +2133,16 @@ fn paint_grid_content(
     }
 
     // Row-number gutter, pinned to the left edge of the viewport so horizontal
-    // scrolling never hides it.
-    let gutter_rect = Rect::from_min_max(
-        Pos2::new(pinned_x, clip.top()),
-        Pos2::new(pinned_x + GRID_ROWNUM_W, clip.bottom()),
+    // scrolling never hides it. Its fill covers the full viewport height and is
+    // painted after the rows so no cell content can show through it.
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(gutter_left, clip.top()),
+            Pos2::new(pinned_right, clip.bottom()),
+        ),
+        CornerRadius::ZERO,
+        p.panel,
     );
-    painter.rect_filled(gutter_rect, CornerRadius::ZERO, p.panel);
     for row_ix in first_row..last_row {
         let y = body_screen_top + row_ix as f32 * GRID_ROW_H;
         let row_touched = sel_rows
@@ -2129,9 +2150,9 @@ fn paint_grid_content(
             .unwrap_or(false);
         if row_touched {
             painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(pinned_x, y),
-                    Vec2::new(GRID_ROWNUM_W, GRID_ROW_H),
+                Rect::from_min_max(
+                    Pos2::new(gutter_left, y),
+                    Pos2::new(pinned_right, y + GRID_ROW_H),
                 ),
                 CornerRadius::ZERO,
                 p.selected,
@@ -2140,27 +2161,27 @@ fn paint_grid_content(
         let number = painter.layout_no_wrap((row_ix + 1).to_string(), mono(11.0), p.muted);
         painter.galley(
             Pos2::new(
-                pinned_x + GRID_ROWNUM_W - 8.0 - number.size().x,
+                pinned_right - 8.0 - number.size().x,
                 y + GRID_ROW_H * 0.5 - number.size().y * 0.5,
             ),
             number,
             p.muted,
         );
         painter.hline(
-            pinned_x..=pinned_x + GRID_ROWNUM_W,
+            gutter_left..=pinned_right,
             y + GRID_ROW_H - 0.5,
             Stroke::new(1.0, p.border),
         );
     }
     painter.vline(
-        pinned_x + GRID_ROWNUM_W - 0.5,
+        pinned_right - 0.5,
         vis_body_top..=vis_body_bottom,
         Stroke::new(1.0, p.border_strong),
     );
 
     if row_count == 0 {
         painter.text(
-            Pos2::new(pinned_x + GRID_ROWNUM_W + 16.0, body_screen_top + 24.0),
+            Pos2::new(pinned_right + 16.0, body_screen_top + 24.0),
             Align2::LEFT_CENTER,
             "Sin filas",
             font(12.0),
@@ -2168,39 +2189,41 @@ fn paint_grid_content(
         );
     }
 
-    // Sticky header painted last so rows scroll underneath it. Column headers
-    // are clipped to the right of the pinned gutter.
-    let header_y = origin.y + viewport.min.y;
-    let header_rect = Rect::from_min_size(
-        Pos2::new(origin.x, header_y),
-        Vec2::new(total_w, GRID_HEADER_H),
+    // Sticky header painted last so rows scroll underneath it. It is anchored and
+    // snapped to the viewport's top edge, so it does not jitter while scrolling;
+    // column headers are clipped to the right of the pinned gutter.
+    let header_top = header_y.min(clip.top());
+    let header_bottom = header_y + GRID_HEADER_H;
+    let header_rect = Rect::from_min_max(
+        Pos2::new(origin.x, header_top),
+        Pos2::new(origin.x + total_w, header_bottom),
     );
     let header = painter.with_clip_rect(clip);
     header.rect_filled(header_rect, CornerRadius::ZERO, p.panel);
     let header_data = painter.with_clip_rect(Rect::from_min_max(
-        Pos2::new(pinned_x + GRID_ROWNUM_W, header_y),
-        Pos2::new(clip.right(), header_y + GRID_HEADER_H),
+        Pos2::new(pinned_right, header_top),
+        Pos2::new(clip.right(), header_bottom),
     ));
     for col in first_col..last_col {
         let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
         if let Some(galley) = header_galleys.get(col) {
-            let ty = header_rect.center().y - galley.size().y * 0.5;
+            let ty = header_y + GRID_HEADER_H * 0.5 - galley.size().y * 0.5;
             header_data.galley(Pos2::new(x + 6.0, ty), galley.clone(), p.text);
         }
         header_data.vline(
             x + widths[col] - 0.5,
-            header_y..=header_y + GRID_HEADER_H,
+            header_top..=header_bottom,
             Stroke::new(1.0, p.border),
         );
     }
     header.hline(
         origin.x..=origin.x + table_w,
-        header_y + GRID_HEADER_H - 0.5,
+        header_bottom - 0.5,
         Stroke::new(1.0, p.border_strong),
     );
     header.vline(
-        pinned_x + GRID_ROWNUM_W - 0.5,
-        header_y..=header_y + GRID_HEADER_H,
+        pinned_right - 0.5,
+        header_top..=header_bottom,
         Stroke::new(1.0, p.border_strong),
     );
 }
@@ -2373,9 +2396,8 @@ mod pinned_gutter_tests {
     use super::*;
     use gestor_core::DataSetBuilder;
 
-    fn sample_tab() -> TableTab {
+    fn sample_tab(rows: usize) -> TableTab {
         let cols = 12usize;
-        let rows = 5usize;
         let mut builder = DataSetBuilder::new((0..cols).map(|c| (format!("col{c}"), false)));
         for row in 0..rows {
             for col in 0..cols {
@@ -2410,58 +2432,106 @@ mod pinned_gutter_tests {
         found
     }
 
+    fn wheel(delta: Vec2, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        }
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        tab: &mut TableTab,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                let _ = paint_grid(ui, tab);
+            });
+        });
+        out.textures_delta.clear();
+        out
+    }
+
     #[test]
     fn row_number_gutter_stays_pinned_while_scrolling_horizontally() {
-        let ctx = egui::Context::default();
-        theme::install(&ctx);
-        let mut tab = sample_tab();
-        let screen = Vec2::new(600.0, 400.0);
-        let pointer = Pos2::new(300.0, 220.0);
-        let mut gutter_x: Vec<f32> = Vec::new();
-        let mut header_x: Vec<f32> = Vec::new();
-        for frame in 0..20 {
-            let mut events = vec![egui::Event::PointerMoved(pointer)];
-            if (2..10).contains(&frame) {
-                events.push(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(-120.0, 0.0),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Wheel,
-                    modifiers: egui::Modifiers::SHIFT,
-                });
+        for ppp in [1.0f32, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            let mut tab = sample_tab(5);
+            let pointer = Pos2::new(300.0, 220.0);
+            let mut gutter_x: Vec<f32> = Vec::new();
+            let mut header_x: Vec<f32> = Vec::new();
+            for frame in 0..20 {
+                let mut events = vec![egui::Event::PointerMoved(pointer)];
+                if (2..10).contains(&frame) {
+                    events.push(wheel(Vec2::new(-120.0, 0.0), egui::Modifiers::SHIFT));
+                }
+                let out = run_frame(&ctx, &mut tab, events);
+                let texts = text_positions(&out, &["1", "col0"]);
+                if let Some((_, x, _)) = texts.iter().find(|(s, _, _)| s == "1") {
+                    gutter_x.push(*x);
+                }
+                if let Some((_, x, _)) = texts.iter().find(|(s, _, _)| s == "col0") {
+                    header_x.push(*x);
+                }
             }
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
-                events,
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::no_frame().show(ui, |ui| {
-                    let _ = paint_grid(ui, &mut tab);
-                });
-            });
-            out.textures_delta.clear();
-            let texts = text_positions(&out, &["1", "col0", "col5"]);
-            let one = texts.iter().find(|(s, _, _)| s == "1").map(|t| t.1);
-            let col0 = texts.iter().find(|(s, _, _)| s == "col0").map(|t| t.1);
-            if let Some(x) = one {
-                gutter_x.push(x);
-            }
-            if let Some(x) = col0 {
-                header_x.push(x);
-            }
+            assert!(header_x.len() >= 2, "ppp {ppp}: header col0 should be painted");
+            assert!(
+                *header_x.last().unwrap() < header_x[1] - 50.0,
+                "ppp {ppp}: horizontal scroll did not move the columns: {header_x:?}"
+            );
+            assert!(gutter_x.len() >= 5, "ppp {ppp}: row-number gutter vanished: {gutter_x:?}");
+            let base = gutter_x[0];
+            assert!(
+                gutter_x.iter().all(|x| (x - base).abs() < 0.01),
+                "ppp {ppp}: row-number gutter jittered horizontally: {gutter_x:?}"
+            );
         }
-        assert!(header_x.len() >= 2, "header col0 should be painted");
-        let scrolled = header_x.last().unwrap();
-        assert!(
-            *scrolled < header_x[1] - 50.0,
-            "horizontal scroll did not move the columns: {header_x:?}"
-        );
-        assert!(gutter_x.len() >= 5, "row-number gutter vanished: {gutter_x:?}");
-        let base = gutter_x[0];
-        assert!(
-            gutter_x.iter().all(|x| (x - base).abs() < 1.5),
-            "row-number gutter moved while scrolling: {gutter_x:?}"
-        );
+    }
+
+    #[test]
+    fn header_and_gutter_stay_fixed_during_vertical_scroll() {
+        for ppp in [1.0f32, 1.25] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            let mut tab = sample_tab(80);
+            let pointer = Pos2::new(300.0, 220.0);
+            let mut header_y: Vec<f32> = Vec::new();
+            let mut header_x: Vec<f32> = Vec::new();
+            for frame in 0..20 {
+                let mut events = vec![egui::Event::PointerMoved(pointer)];
+                if (2..10).contains(&frame) {
+                    events.push(wheel(Vec2::new(0.0, -37.0), egui::Modifiers::NONE));
+                }
+                let out = run_frame(&ctx, &mut tab, events);
+                let texts = text_positions(&out, &["col0"]);
+                if let Some((_, x, y)) = texts.iter().find(|(s, _, _)| s == "col0") {
+                    header_x.push(*x);
+                    header_y.push(*y);
+                }
+            }
+            assert!(header_y.len() >= 5, "ppp {ppp}: header disappeared: {header_y:?}");
+            let base_x = header_x[0];
+            let base_y = header_y[0];
+            assert!(
+                header_x.iter().all(|x| (x - base_x).abs() < 0.01),
+                "ppp {ppp}: header x moved: {header_x:?}"
+            );
+            assert!(
+                header_y.iter().all(|y| (y - base_y).abs() < 0.01),
+                "ppp {ppp}: header jittered vertically: {header_y:?}"
+            );
+        }
     }
 }
