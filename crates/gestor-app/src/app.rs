@@ -2367,3 +2367,101 @@ mod million_row_bench {
         }
     }
 }
+
+#[cfg(test)]
+mod pinned_gutter_tests {
+    use super::*;
+    use gestor_core::DataSetBuilder;
+
+    fn sample_tab() -> TableTab {
+        let cols = 12usize;
+        let rows = 5usize;
+        let mut builder = DataSetBuilder::new((0..cols).map(|c| (format!("col{c}"), false)));
+        for row in 0..rows {
+            for col in 0..cols {
+                builder.push_text(col, &format!("v{row}-{col}"));
+            }
+            builder.end_row();
+        }
+        TableTab {
+            id: 1,
+            conn_id: 1,
+            database: "db".into(),
+            table: "t".into(),
+            state: TabState::Ready,
+            pending: false,
+            data: Some(builder.finish()),
+            grid: GridCache::new(),
+            selection: None,
+            builder: BuilderState::new(),
+        }
+    }
+
+    fn text_positions(out: &egui::FullOutput, wanted: &[&str]) -> Vec<(String, f32, f32)> {
+        let mut found = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                let s = text.galley.text().to_string();
+                if wanted.contains(&s.as_str()) {
+                    found.push((s, text.pos.x, text.pos.y));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn row_number_gutter_stays_pinned_while_scrolling_horizontally() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab();
+        let screen = Vec2::new(600.0, 400.0);
+        let pointer = Pos2::new(300.0, 220.0);
+        let mut gutter_x: Vec<f32> = Vec::new();
+        let mut header_x: Vec<f32> = Vec::new();
+        for frame in 0..20 {
+            let mut events = vec![egui::Event::PointerMoved(pointer)];
+            if (2..10).contains(&frame) {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(-120.0, 0.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::SHIFT,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = paint_grid(ui, &mut tab);
+                });
+            });
+            out.textures_delta.clear();
+            let texts = text_positions(&out, &["1", "col0", "col5"]);
+            let one = texts.iter().find(|(s, _, _)| s == "1").map(|t| t.1);
+            let col0 = texts.iter().find(|(s, _, _)| s == "col0").map(|t| t.1);
+            if let Some(x) = one {
+                gutter_x.push(x);
+            }
+            if let Some(x) = col0 {
+                header_x.push(x);
+            }
+        }
+        assert!(header_x.len() >= 2, "header col0 should be painted");
+        let scrolled = header_x.last().unwrap();
+        assert!(
+            *scrolled < header_x[1] - 50.0,
+            "horizontal scroll did not move the columns: {header_x:?}"
+        );
+        assert!(gutter_x.len() >= 5, "row-number gutter vanished: {gutter_x:?}");
+        let base = gutter_x[0];
+        assert!(
+            gutter_x.iter().all(|x| (x - base).abs() < 1.5),
+            "row-number gutter moved while scrolling: {gutter_x:?}"
+        );
+    }
+}
