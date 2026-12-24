@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "gestor-app"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "eframe",
  "gestor-core",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "gestor-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "serde",
  "serde_json",

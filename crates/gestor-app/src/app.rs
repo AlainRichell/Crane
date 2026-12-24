@@ -2220,9 +2220,10 @@ fn paint_grid_content(
         );
     }
     // The empty row-number header cell has no right nor bottom border; the header's
-    // bottom rule starts at the first data column.
+    // bottom rule starts at the first data column, one point left so its first pixel
+    // closes the corner against the body gutter's right border.
     header.hline(
-        pinned_right..=origin.x + table_w,
+        (pinned_right - 1.0)..=origin.x + table_w,
         header_bottom - 0.5,
         Stroke::new(1.0, p.border_strong),
     );
