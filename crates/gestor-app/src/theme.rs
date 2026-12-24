@@ -161,6 +161,9 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.menu_margin = egui::Margin::same(4);
         // Snappy, classic wheel scroll: no animated glide.
         s.scroll_animation = egui::style::ScrollAnimation::none();
+        // No edge fade gradients over scrolled content: they washed out the
+        // pinned row-number gutter and the grid header while scrolling.
+        s.spacing.scroll.fade.strength = 0.0;
         s.text_styles
             .insert(egui::TextStyle::Body, font(12.5));
         s.text_styles

@@ -1033,9 +1033,7 @@ impl App {
             let resp = ui.interact(tab_rect, ui.scope_id().with(("tab", tab.id)), Sense::click());
             {
                 let painter = ui.painter();
-                let bg = if active {
-                    p.surface
-                } else if resp.hovered() {
+                let bg = if !active && resp.hovered() {
                     p.hover
                 } else {
                     p.panel
@@ -2532,6 +2530,49 @@ mod pinned_gutter_tests {
                 header_y.iter().all(|y| (y - base_y).abs() < 0.01),
                 "ppp {ppp}: header jittered vertically: {header_y:?}"
             );
+        }
+    }
+
+    #[test]
+    fn no_scroll_fade_overlays_the_pinned_gutter() {
+        for ppp in [1.0f32, 1.25] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            let mut tab = sample_tab(80);
+            let pointer = Pos2::new(300.0, 220.0);
+            let mut checked = 0;
+            for frame in 0..24 {
+                let mut events = vec![egui::Event::PointerMoved(pointer)];
+                if (2..7).contains(&frame) {
+                    events.push(wheel(Vec2::new(-120.0, 0.0), egui::Modifiers::SHIFT));
+                }
+                if (10..16).contains(&frame) {
+                    events.push(wheel(Vec2::new(0.0, -37.0), egui::Modifiers::NONE));
+                }
+                let out = run_frame(&ctx, &mut tab, events);
+                if frame >= 4 {
+                    let probe = Rect::from_min_max(Pos2::new(2.0, 40.0), Pos2::new(38.0, 330.0));
+                    for cs in &out.shapes {
+                        if let egui::Shape::Mesh(mesh) = &cs.shape {
+                            let alpha = mesh
+                                .vertices
+                                .iter()
+                                .map(|v| v.color.a())
+                                .max()
+                                .unwrap_or(0);
+                            if alpha > 0 && cs.shape.visual_bounding_rect().intersects(probe) {
+                                panic!(
+                                    "ppp {ppp} frame {frame}: translucent mesh over the pinned gutter: {:?}",
+                                    cs.shape.visual_bounding_rect()
+                                );
+                            }
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked >= 10);
         }
     }
 }
