@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/gestor-core", "crates/gestor-app"]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 
 [workspace.dependencies]
@@ -12,6 +12,10 @@ serde_json = "1"
 
 [profile.dev]
 opt-level = 1
+# Keep the debug exe as fast as release: no overflow checks and no
+# debug_assertions (egui_glow's glGetError per mesh is gated on debug_assertions).
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package."*"]
 opt-level = 2

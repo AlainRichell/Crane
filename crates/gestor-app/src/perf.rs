@@ -3,10 +3,120 @@
 //! time and the wall gap between frames, one summary line per second, in
 //! `%APPDATA%\GestorDB\perf.log` (truncated on every start).
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+
+type ScopeMap = HashMap<String, (f64, u32)>;
+
+fn scope_stats() -> &'static Mutex<ScopeMap> {
+    static STATS: OnceLock<Mutex<ScopeMap>> = OnceLock::new();
+    STATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Install the tracing subscriber that turns eframe/egui `profiling::scope!`
+/// markers into per-scope timings reported in perf.log.
+pub fn install_profiling() {
+    let _ = tracing::subscriber::set_global_default(ScopeSubscriber {
+        next_id: AtomicU64::new(1),
+        spans: Mutex::new(HashMap::new()),
+    });
+}
+
+struct ScopeSubscriber {
+    next_id: AtomicU64,
+    spans: Mutex<HashMap<u64, (String, Instant)>>,
+}
+
+struct FieldVisitor {
+    message: String,
+}
+
+impl Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+}
+
+impl Subscriber for ScopeSubscriber {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+        let mut visitor = FieldVisitor {
+            message: String::new(),
+        };
+        attrs.record(&mut visitor);
+        let meta = attrs.metadata().name();
+        let label = if visitor.message.is_empty() {
+            meta.to_owned()
+        } else {
+            visitor
+                .message
+                .rsplit("::")
+                .next()
+                .unwrap_or(meta)
+                .to_owned()
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.spans
+            .lock()
+            .unwrap()
+            .insert(id, (label, Instant::now()));
+        Id::from_u64(id)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, _event: &Event<'_>) {}
+
+    fn enter(&self, span: &Id) {
+        if let Some(entry) = self.spans.lock().unwrap().get_mut(&span.into_u64()) {
+            entry.1 = Instant::now();
+        }
+    }
+
+    fn exit(&self, span: &Id) {
+        let removed = self.spans.lock().unwrap().remove(&span.into_u64());
+        if let Some((label, start)) = removed {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let mut stats = scope_stats().lock().unwrap();
+            let entry = stats.entry(label).or_insert((0.0, 0));
+            entry.0 += ms;
+            entry.1 += 1;
+        }
+    }
+}
+
+/// Per-frame totals of every profiling scope seen since the last call.
+fn drain_scopes_per_frame(frames: f64) -> String {
+    let mut items: Vec<(String, f64)> = match scope_stats().lock() {
+        Ok(mut stats) => stats
+            .drain()
+            .map(|(name, (ms, _count))| (name, ms / frames))
+            .collect(),
+        Err(_) => return String::new(),
+    };
+    items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    items.truncate(12);
+    items
+        .iter()
+        .map(|(name, ms)| format!("{name}={ms:.2}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub struct PerfLog {
     file: Option<File>,
@@ -110,6 +220,10 @@ impl PerfLog {
                 self.gap_ms_max,
                 self.events,
             );
+            let scopes = drain_scopes_per_frame(n);
+            if !scopes.is_empty() {
+                let _ = writeln!(file, "  scopes(ms/frame): {scopes}");
+            }
             let _ = file.flush();
             self.window_start = now;
             self.frames = 0;

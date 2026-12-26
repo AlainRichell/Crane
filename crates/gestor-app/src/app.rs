@@ -3177,11 +3177,12 @@ mod full_frame_bench {
     #[test]
     #[ignore]
     fn full_ui_frame_bench() {
+        for (screen_w, screen_h) in [(1180.0f32, 740.0f32), (1920.0, 999.0)] {
         for (rows, cols) in [(200usize, 8usize), (200, 40), (50_000, 8)] {
             let ctx = egui::Context::default();
             theme::install(&ctx);
             let mut app = make_app(ctx.clone(), make_tab(rows, cols));
-            let screen = Vec2::new(1180.0, 740.0);
+            let screen = Vec2::new(screen_w, screen_h);
             let mut idle = Vec::new();
             let mut scroll = Vec::new();
             let mut click = Vec::new();
@@ -3228,6 +3229,17 @@ mod full_frame_bench {
                     app.editor(ui);
                 });
                 out.textures_delta.clear();
+                let mut tex_px = 0usize;
+                let mut tex_count = 0usize;
+                for (_, deltas) in &out.textures_delta.set {
+                    for d in deltas {
+                        tex_count += 1;
+                        tex_px += d.image.width() * d.image.height();
+                    }
+                }
+                if frame == 60 {
+                    println!("frame60: prims={} texture_count={tex_count} px={tex_px}", ctx.tessellate(out.shapes.clone(), out.pixels_per_point).len());
+                }
                 let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let verts: usize = prims
@@ -3254,10 +3266,11 @@ mod full_frame_bench {
             let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
             let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
             println!(
-                "rows={rows} cols={cols}: idle avg {:.2} max {:.2} | click avg {:.2} max {:.2} | wheel avg {:.2} max {:.2} ms",
+                "screen={screen_w:.0}x{screen_h:.0} rows={rows} cols={cols}: idle avg {:.2} max {:.2} | click avg {:.2} max {:.2} | wheel avg {:.2} max {:.2} ms",
                 avg(&idle), max(&idle), avg(&click), max(&click), avg(&scroll), max(&scroll)
             );
             // how much the wheel moved the scroll offset over the 12 wheel frames
+        }
         }
     }
 }

@@ -47,6 +47,7 @@ fn main() -> eframe::Result {
                 "Gestor DB {} | {gl_info} | vsync=false",
                 env!("CARGO_PKG_VERSION")
             );
+            perf::install_profiling();
             let perf = perf::PerfLog::start(&header);
             Ok(Box::new(app::App::new(cc.egui_ctx.clone(), perf)) as Box<dyn eframe::App>)
         }),
