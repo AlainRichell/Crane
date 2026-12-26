@@ -2,6 +2,7 @@
 
 mod app;
 mod db;
+mod perf;
 mod secrets;
 mod store;
 mod theme;
@@ -28,7 +29,26 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(cc.egui_ctx.clone())) as Box<dyn eframe::App>)
+            let gl_info = match &cc.gl {
+                Some(gl) => {
+                    use eframe::glow::HasContext as _;
+                    unsafe {
+                        format!(
+                            "GL vendor={:?} renderer={:?} version={:?}",
+                            gl.get_parameter_string(eframe::glow::VENDOR),
+                            gl.get_parameter_string(eframe::glow::RENDERER),
+                            gl.get_parameter_string(eframe::glow::VERSION)
+                        )
+                    }
+                }
+                None => "GL: none".to_owned(),
+            };
+            let header = format!(
+                "Gestor DB {} | {gl_info} | vsync=false",
+                env!("CARGO_PKG_VERSION")
+            );
+            let perf = perf::PerfLog::start(&header);
+            Ok(Box::new(app::App::new(cc.egui_ctx.clone(), perf)) as Box<dyn eframe::App>)
         }),
     )
 }

@@ -2,6 +2,7 @@
 //! bottom query builder strip and status bar.
 
 use crate::db;
+use crate::perf::PerfLog;
 use crate::secrets;
 use crate::store;
 use crate::theme::{self, bold_font, font, mono, palette};
@@ -272,10 +273,11 @@ pub struct App {
     tabs: Vec<TableTab>,
     active_tab: Option<u64>,
     next_tab_id: u64,
+    perf: PerfLog,
 }
 
 impl App {
-    pub fn new(ctx: egui::Context) -> Self {
+    pub fn new(ctx: egui::Context, perf: PerfLog) -> Self {
         let (event_tx, event_rx) = channel();
         let (connections, warning) = store::load();
         let mut passwords = secrets::load();
@@ -298,6 +300,7 @@ impl App {
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 1,
+            perf,
         }
     }
 
@@ -702,6 +705,11 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(concat!("Gestor DB ", env!("CARGO_PKG_VERSION")))
+                                .size(11.0)
+                                .color(p.muted),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.1} ms", self.perf.last_cpu_ms()))
                                 .size(11.0)
                                 .color(p.muted),
                         );
@@ -1236,13 +1244,26 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let started = std::time::Instant::now();
+        let events = ui.input(|i| i.events.len());
         self.poll_events();
         self.toolbar(ui);
         self.status_bar(ui);
         self.sidebar(ui);
         self.editor(ui);
         self.dialogs(ui.ctx());
+        let ui_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let cpu_ms = frame.info().cpu_usage.map(|s| s * 1000.0);
+        let screen = ui.max_rect();
+        self.perf.frame_time(
+            ui_ms,
+            cpu_ms,
+            events,
+            screen.width(),
+            screen.height(),
+            ui.ctx().pixels_per_point(),
+        );
     }
 }
 
@@ -3053,6 +3074,7 @@ mod full_frame_bench {
             tabs: vec![tab],
             active_tab: Some(1),
             next_tab_id: 2,
+            perf: PerfLog::disabled(),
         }
     }
 
@@ -3078,6 +3100,77 @@ mod full_frame_bench {
             selection: None,
             scroll: Vec2::ZERO,
             builder: BuilderState::new(),
+        }
+    }
+
+    fn make_app_with_tree(ctx: egui::Context, table_count: usize) -> App {
+        let mut app = make_app(ctx, make_tab(200, 8));
+        app.connections.push(ConnectionConfig {
+            id: 1,
+            name: "Local".into(),
+            kind: DriverKind::MySql,
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "root".into(),
+            database: String::new(),
+            file_path: String::new(),
+        });
+        app.conn_state.insert(1, ConnState::Connected);
+        app.expanded_conns.insert(1);
+        let mut tree = ConnTree {
+            databases: vec!["bd_prueba".into()],
+            expanded_dbs: HashSet::new(),
+            tables: HashMap::new(),
+        };
+        tree.expanded_dbs.insert("bd_prueba".into());
+        tree.tables.insert(
+            "bd_prueba".into(),
+            Ok((0..table_count)
+                .map(|i| db::TableInfo {
+                    name: format!("tabla_{i}"),
+                    is_view: i % 7 == 0,
+                })
+                .collect()),
+        );
+        app.trees.insert(1, tree);
+        app
+    }
+
+    #[test]
+    #[ignore]
+    fn sidebar_tree_frame_bench() {
+        for table_count in [0usize, 100, 500] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let mut app = make_app_with_tree(ctx.clone(), table_count);
+            let screen = Vec2::new(1180.0, 740.0);
+            let mut times = Vec::new();
+            for frame in 0..24 {
+                let mut events: Vec<egui::Event> = Vec::new();
+                if frame >= 2 {
+                    events.push(egui::Event::PointerMoved(Pos2::new(420.0, 260.0)));
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                    events,
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.toolbar(ui);
+                    app.status_bar(ui);
+                    app.sidebar(ui);
+                    app.editor(ui);
+                });
+                out.textures_delta.clear();
+                let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+                if frame >= 4 {
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let avg = times.iter().sum::<f64>() / times.len() as f64;
+            let max = times.iter().cloned().fold(0.0, f64::max);
+            println!("sidebar tables={table_count}: avg {avg:.2} ms max {max:.2} ms");
         }
     }
 
