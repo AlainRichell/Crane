@@ -19,7 +19,7 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 raw-window-handle = "0.6"
 mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
 serde_json = { workspace = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Graphics_Gdi"] }
 # Enables the `profiling::scope!` markers inside eframe/egui/epaint as tracing spans
 # so perf.log can break a real frame down per phase.
 profiling = { version = "1.0", default-features = false, features = ["profile-with-tracing"] }

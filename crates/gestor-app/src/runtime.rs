@@ -1,9 +1,15 @@
 //! Minimal window + GL shell built on winit/glutin/egui_glow instead of eframe's
-//! runner, so the EGL path (ANGLE over Direct3D 11 on Windows) can be preferred
-//! over WGL. WGL presents a window through a full-window GDI copy that costs
-//! ~5.5 ns per pixel on the test machine (11-15 ms per frame at 1920x1057);
-//! ANGLE presents through a DXGI swap chain on the GPU. If the ANGLE DLLs are
-//! missing, glutin falls back to WGL automatically.
+//! runner.
+//!
+//! Present path: on this machine DWM composites every window pixel on the CPU
+//! (~4-5 ns per window pixel), so swapping a full window costs 7-10 ms at
+//! 1920x1057 no matter the API (WGL, ANGLE/DXGI and borderless fullscreen all
+//! measured the same). GDI apps like DBeaver feel instant because they only
+//! invalidate dirty rectangles. So the fast path renders with ANGLE (EGL over
+//! Direct3D 11) into an offscreen framebuffer, reads back only the changed
+//! rectangle and BitBlts it onto the window with GDI. If the EGL pbuffer/FBO
+//! path cannot be created, the shell falls back to a classic WGL window surface
+//! with `swap_buffers`.
 
 use crate::app::App;
 use crate::perf::{self, PerfLog};
@@ -14,9 +20,11 @@ use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext};
 use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
-use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+use glutin::surface::{
+    PbufferSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface,
+};
 use glutin_winit::{ApiPreference, DisplayBuilder};
-use raw_window_handle::HasWindowHandle;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +33,10 @@ use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, RGBQUAD, SRCCOPY,
+};
 
 pub fn run(
     egui_ctx: egui::Context,
@@ -49,26 +61,53 @@ struct Shell {
     repaint_at: Option<Instant>,
 }
 
+enum Presenter {
+    /// ANGLE offscreen FBO + GDI BitBlt of the changed rectangle. The EGL
+    /// context and pbuffer it was created on must stay alive as long as the
+    /// painter uses the context.
+    Gdi {
+        gdi: GdiPresenter,
+        _context: PossiblyCurrentContext,
+        _pbuffer: Surface<PbufferSurface>,
+    },
+    /// Classic window surface with `swap_buffers` (WGL fallback).
+    Swap {
+        surface: Surface<WindowSurface>,
+        context: PossiblyCurrentContext,
+    },
+}
+
+struct GdiPresenter {
+    fbo: glow::Framebuffer,
+    color: glow::Texture,
+    fb_size: [u32; 2],
+    hwnd: isize,
+    mem_dc: isize,
+    dib: isize,
+    bits: *mut u8,
+    scratch: Vec<u8>,
+}
+
 struct Active {
     window: Window,
-    gl_surface: Surface<WindowSurface>,
-    gl_context: PossiblyCurrentContext,
+    presenter: Presenter,
     painter: egui_glow::Painter,
     egui_winit: egui_winit::State,
     app: App,
-    /// Render time (UI + tessellation + GL submit, before the swap wait) of the
-    /// previous frame, the same figure eframe exposes as `cpu_usage`.
+    /// Render time (UI + tessellation + GL submit, before the present wait) of
+    /// the previous frame, the same figure eframe exposes as `cpu_usage`.
     last_cpu_ms: Option<f32>,
     painted: bool,
     /// Per-primitive signatures of the last presented frame; frames identical
-    /// to it skip clear/paint/swap, frames that differ only in a small area
-    /// present just that rectangle (EGL swap-with-damage). Presenting a window
-    /// costs several ns per window pixel in DWM on this machine.
+    /// to it skip clear/paint/present, frames that differ only in a small area
+    /// present just that rectangle.
     last_sigs: Vec<PrimSig>,
     last_screen_px: [u32; 2],
-    full_swaps: u64,
-    damage_swaps: u64,
+    full_presents: u64,
+    partial_presents: u64,
     skipped_frames: u64,
+    /// Next present must cover the whole window (resize, un-occlusion, ...).
+    force_full: bool,
 }
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -167,13 +206,200 @@ fn gl_info(gl: &glow::Context) -> String {
     }
 }
 
+impl GdiPresenter {
+    fn new(gl: &glow::Context, hwnd: isize, size: [u32; 2]) -> Result<Self, String> {
+        let (fbo, color) = create_fbo(gl, size)?;
+        let screen_dc = unsafe { GetDC(hwnd as *mut _) };
+        if screen_dc.is_null() {
+            return Err("GetDC failed".into());
+        }
+        let mem_dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        let (dib, bits) = create_dib(screen_dc, size)?;
+        unsafe {
+            SelectObject(mem_dc, dib as *mut _);
+            ReleaseDC(hwnd as *mut _, screen_dc);
+        }
+        Ok(Self {
+            fbo,
+            color,
+            fb_size: size,
+            hwnd,
+            mem_dc: mem_dc as isize,
+            dib: dib as isize,
+            bits,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn resize(&mut self, gl: &glow::Context, size: [u32; 2]) {
+        if self.fb_size == size {
+            return;
+        }
+        if let Ok((fbo, color)) = create_fbo(gl, size) {
+            unsafe {
+                use glow::HasContext as _;
+                gl.delete_framebuffer(self.fbo);
+                gl.delete_texture(self.color);
+            }
+            self.fbo = fbo;
+            self.color = color;
+            self.fb_size = size;
+        }
+        let screen_dc = unsafe { GetDC(self.hwnd as *mut _) };
+        if let Ok((dib, bits)) = create_dib(screen_dc, size) {
+            unsafe {
+                SelectObject(self.mem_dc as *mut _, dib as *mut _);
+                DeleteObject(self.dib as *mut _);
+                ReleaseDC(self.hwnd as *mut _, screen_dc);
+            }
+            self.dib = dib as isize;
+            self.bits = bits;
+        }
+    }
+
+    /// Read the rectangle back from the FBO and blit it onto the window.
+    fn present(&mut self, gl: &glow::Context, rect: [i32; 4]) -> Result<(), String> {
+        let [x, y, w, h] = rect;
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let fb_h = self.fb_size[1] as i32;
+        let y_gl = fb_h - (y + h);
+        let len = (w as usize) * (h as usize) * 4;
+        self.scratch.resize(len, 0);
+        unsafe {
+            use glow::HasContext as _;
+            gl.read_pixels(
+                x,
+                y_gl,
+                w,
+                h,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut self.scratch)),
+            );
+        }
+        // GL rows are bottom-up RGBA; the DIB is top-down BGRA.
+        let dib_w = self.fb_size[0] as usize;
+        let row_bytes = w as usize * 4;
+        for row in 0..h as usize {
+            let src = &self.scratch[row * row_bytes..(row + 1) * row_bytes];
+            let dst_row = y as usize + (h as usize - 1 - row);
+            let dst_off = (dst_row * dib_w + x as usize) * 4;
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(self.bits.add(dst_off), row_bytes);
+                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+        }
+        unsafe {
+            let hdc = GetDC(self.hwnd as *mut _);
+            BitBlt(hdc, x, y, w, h, self.mem_dc as *mut _, x, y, SRCCOPY);
+            ReleaseDC(self.hwnd as *mut _, hdc);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GdiPresenter {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.dib as *mut _);
+            DeleteDC(self.mem_dc as *mut _);
+        }
+    }
+}
+
+fn create_fbo(
+    gl: &glow::Context,
+    size: [u32; 2],
+) -> Result<(glow::Framebuffer, glow::Texture), String> {
+    use glow::HasContext as _;
+    unsafe {
+        let color = gl.create_texture().map_err(|e| format!("FBO texture: {e}"))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(color));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            size[0] as i32,
+            size[1] as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        let fbo = gl.create_framebuffer().map_err(|e| format!("FBO: {e}"))?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(color),
+            0,
+        );
+        let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            return Err(format!("FBO incomplete: {status:#x}"));
+        }
+        Ok((fbo, color))
+    }
+}
+
+fn create_dib(screen_dc: *mut std::ffi::c_void, size: [u32; 2]) -> Result<(*mut std::ffi::c_void, *mut u8), String> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size[0] as i32,
+            biHeight: -(size[1] as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dib = unsafe {
+        CreateDIBSection(
+            screen_dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if dib.is_null() || bits.is_null() {
+        return Err("CreateDIBSection failed".into());
+    }
+    Ok((dib, bits as *mut u8))
+}
+
 impl Shell {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Active, String> {
-        match self.init_with(event_loop, ApiPreference::PreferEgl) {
+        match self.init_gdi(event_loop) {
             Ok(active) => Ok(active),
             Err(err) => {
-                perf::diag(&format!("EGL (ANGLE) path failed: {err}"));
-                let result = self.init_with(event_loop, ApiPreference::FallbackEgl);
+                perf::diag(&format!("ANGLE/GDI path failed: {err}"));
+                let result = self.init_swap(event_loop);
                 if let Err(err) = &result {
                     perf::diag(&format!("WGL fallback also failed: {err}"));
                 }
@@ -182,11 +408,9 @@ impl Shell {
         }
     }
 
-    fn init_with(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        preference: ApiPreference,
-    ) -> Result<Active, String> {
+    /// Create window + ANGLE EGL context on a pbuffer, offscreen FBO and GDI
+    /// blitter.
+    fn init_gdi(&mut self, event_loop: &ActiveEventLoop) -> Result<Active, String> {
         let attrs: WindowAttributes = Window::default_attributes()
             .with_title("Gestor DB")
             .with_inner_size(LogicalSize::new(1180.0, 740.0))
@@ -194,21 +418,16 @@ impl Shell {
 
         let template = ConfigTemplateBuilder::new().with_transparency(false);
         let (window, gl_config) = DisplayBuilder::new()
-            // EGL (ANGLE/D3D11) first, WGL as fallback when ANGLE is unavailable.
-            .with_preference(preference)
+            .with_preference(ApiPreference::PreferEgl)
             .with_window_attributes(Some(attrs))
-            .build(
-                event_loop,
-                template,
-                |mut configs| {
-                    configs
-                        .next()
-                        .expect("failed to find a matching GL configuration")
-                },
-            )
+            .build(event_loop, template, |mut configs| {
+                configs
+                    .next()
+                    .expect("failed to find a matching GL configuration")
+            })
             .map_err(|e| format!("glutin display: {e}"))?;
-        perf::diag(&format!("display ok ({preference:?})"));
         let window = window.ok_or_else(|| "window creation failed".to_owned())?;
+        perf::diag("display ok (PreferEgl)");
         let raw_handle = window
             .window_handle()
             .map_err(|e| format!("window handle: {e}"))?
@@ -229,18 +448,15 @@ impl Shell {
         perf::diag("context ok");
 
         let size = window.inner_size();
-        let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
-            raw_handle,
-            NonZeroU32::new(size.width.max(1)).unwrap(),
-            NonZeroU32::new(size.height.max(1)).unwrap(),
-        );
-        let gl_surface = unsafe { gl_display.create_window_surface(&gl_config, &surface_attrs) }
-            .map_err(|e| format!("GL surface: {e}"))?;
+        let pw = NonZeroU32::new(size.width.max(1)).unwrap();
+        let ph = NonZeroU32::new(size.height.max(1)).unwrap();
+        let pbuffer_attrs = SurfaceAttributesBuilder::<PbufferSurface>::new().build(pw, ph);
+        let pbuffer = unsafe { gl_display.create_pbuffer_surface(&gl_config, &pbuffer_attrs) }
+            .map_err(|e| format!("pbuffer: {e}"))?;
         let gl_context = not_current
-            .make_current(&gl_surface)
+            .make_current(&pbuffer)
             .map_err(|e| format!("make_current: {e}"))?;
-        let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::DontWait);
-        perf::diag("surface ok");
+        perf::diag("pbuffer ok");
 
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function_cstr(|name| gl_display.get_proc_address(name))
@@ -249,6 +465,99 @@ impl Shell {
             .map_err(|e| format!("egui_glow painter: {e}"))?;
         perf::diag(&format!("painter ok | {}", gl_info(&gl)));
 
+        let hwnd = match raw_handle {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            _ => return Err("not a Win32 window".into()),
+        };
+        let screen_px = [size.width.max(1), size.height.max(1)];
+        let gdi = GdiPresenter::new(&gl, hwnd, screen_px)?;
+        perf::diag("gdi presenter ok");
+
+        self.finish(
+            window,
+            Presenter::Gdi {
+                gdi,
+                _context: gl_context,
+                _pbuffer: pbuffer,
+            },
+            painter,
+            gl,
+            "GDI (ANGLE offscreen)",
+        )
+    }
+
+    /// Fallback: WGL window surface + swap_buffers (the old behaviour).
+    fn init_swap(&mut self, event_loop: &ActiveEventLoop) -> Result<Active, String> {
+        let attrs: WindowAttributes = Window::default_attributes()
+            .with_title("Gestor DB")
+            .with_inner_size(LogicalSize::new(1180.0, 740.0))
+            .with_min_inner_size(LogicalSize::new(960.0, 600.0));
+
+        let template = ConfigTemplateBuilder::new().with_transparency(false);
+        let (window, gl_config) = DisplayBuilder::new()
+            .with_preference(ApiPreference::FallbackEgl)
+            .with_window_attributes(Some(attrs))
+            .build(event_loop, template, |mut configs| {
+                configs
+                    .next()
+                    .expect("failed to find a matching GL configuration")
+            })
+            .map_err(|e| format!("glutin display: {e}"))?;
+        let window = window.ok_or_else(|| "window creation failed".to_owned())?;
+        let raw_handle = window
+            .window_handle()
+            .map_err(|e| format!("window handle: {e}"))?
+            .as_raw();
+
+        let gl_display = gl_config.display();
+        let context_attrs = [
+            ContextAttributesBuilder::new().build(Some(raw_handle)),
+            ContextAttributesBuilder::new()
+                .with_context_api(ContextApi::Gles(None))
+                .build(Some(raw_handle)),
+        ];
+        let mut created = unsafe { gl_display.create_context(&gl_config, &context_attrs[0]) };
+        if created.is_err() {
+            created = unsafe { gl_display.create_context(&gl_config, &context_attrs[1]) };
+        }
+        let not_current = created.map_err(|e| format!("GL context: {e}"))?;
+
+        let size = window.inner_size();
+        let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_handle,
+            NonZeroU32::new(size.width.max(1)).unwrap(),
+            NonZeroU32::new(size.height.max(1)).unwrap(),
+        );
+        let surface = unsafe { gl_display.create_window_surface(&gl_config, &surface_attrs) }
+            .map_err(|e| format!("GL surface: {e}"))?;
+        let context = not_current
+            .make_current(&surface)
+            .map_err(|e| format!("make_current: {e}"))?;
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+
+        let gl = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(|name| gl_display.get_proc_address(name))
+        });
+        let painter = egui_glow::Painter::new(gl.clone(), "", None, false)
+            .map_err(|e| format!("egui_glow painter: {e}"))?;
+
+        self.finish(
+            window,
+            Presenter::Swap { surface, context },
+            painter,
+            gl,
+            "WGL swap",
+        )
+    }
+
+    fn finish(
+        &mut self,
+        window: Window,
+        presenter: Presenter,
+        painter: egui_glow::Painter,
+        gl: Arc<glow::Context>,
+        path: &str,
+    ) -> Result<Active, String> {
         let egui_winit = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -260,10 +569,10 @@ impl Shell {
 
         perf::install_profiling();
         let header = format!(
-            "Gestor DB {} | {} | vsync=false | gl-path={:?}",
+            "Gestor DB {} | {} | vsync=false | gl-path={}",
             env!("CARGO_PKG_VERSION"),
             gl_info(&gl),
-            preference
+            path
         );
         let perf = PerfLog::start(&header);
         let app = (self.make_app.take().expect("app factory already used"))(
@@ -275,8 +584,7 @@ impl Shell {
         window.request_redraw();
         Ok(Active {
             window,
-            gl_surface,
-            gl_context,
+            presenter,
             painter,
             egui_winit,
             app,
@@ -284,9 +592,10 @@ impl Shell {
             painted: false,
             last_sigs: Vec::new(),
             last_screen_px: [0, 0],
-            full_swaps: 0,
-            damage_swaps: 0,
+            full_presents: 0,
+            partial_presents: 0,
             skipped_frames: 0,
+            force_full: true,
         })
     }
 }
@@ -323,14 +632,24 @@ impl Active {
         let screen_px = [size.width.max(1), size.height.max(1)];
         let primitives = ctx.tessellate(shapes, pixels_per_point);
 
+        let gl_ctx = self.painter.gl().clone();
+        // The offscreen target must match the window before anything is drawn
+        // into it (a resize can land right before this frame).
+        if let Presenter::Gdi { gdi, .. } = &mut self.presenter {
+            if gdi.fb_size != screen_px {
+                gdi.resize(&gl_ctx, screen_px);
+                self.force_full = true;
+            }
+        }
         let sigs: Vec<PrimSig> = primitives.iter().map(prim_sig).collect();
         let textures_dirty = !textures_delta.set.is_empty() || !textures_delta.free.is_empty();
 
-        // Classify the frame: identical (skip all GL work), small change (swap
+        // Classify the frame: identical (skip all GL work), small change (present
         // only the changed rectangle), or full present.
         let mut skip_present = false;
-        let mut damage_px: Option<glutin::surface::Rect> = None;
+        let mut damage: Option<[i32; 4]> = None; // [x, y, w, h] physical px
         if !textures_dirty
+            && !self.force_full
             && self.last_screen_px == screen_px
             && self.last_sigs.len() == sigs.len()
         {
@@ -368,15 +687,9 @@ impl Active {
                         let w = right - x;
                         let h = bottom - y;
                         let area = f64::from(w.max(0)) * f64::from(h.max(0));
-                        let window_area =
-                            f64::from(screen_px[0]) * f64::from(screen_px[1]);
+                        let window_area = f64::from(screen_px[0]) * f64::from(screen_px[1]);
                         if w > 0 && h > 0 && area < 0.6 * window_area {
-                            damage_px = Some(glutin::surface::Rect {
-                                x,
-                                y,
-                                width: w,
-                                height: h,
-                            });
+                            damage = Some([x, y, w, h]);
                         }
                     }
                 }
@@ -386,8 +699,15 @@ impl Active {
         self.last_cpu_ms = Some(frame_started.elapsed().as_secs_f32() * 1000.0);
         self.last_screen_px = screen_px;
         if !skip_present {
+            self.force_full = false;
             // Let the driver know we are about to present (no-op on Windows).
             self.window.pre_present_notify();
+            if let Presenter::Gdi { gdi, .. } = &self.presenter {
+                unsafe {
+                    use glow::HasContext as _;
+                    gl_ctx.bind_framebuffer(glow::FRAMEBUFFER, Some(gdi.fbo));
+                }
+            }
             self.painter.clear(screen_px, self.app.clear_color());
             self.painter.paint_and_update_textures(
                 screen_px,
@@ -395,31 +715,35 @@ impl Active {
                 &primitives,
                 &mut textures_delta,
             );
-            profiling::scope!("swap_buffers");
-            let mut damaged = false;
-            let result = match (damage_px, &self.gl_surface, &self.gl_context) {
-                (
-                    Some(rect),
-                    glutin::surface::Surface::Egl(surface),
-                    glutin::context::PossiblyCurrentContext::Egl(context),
-                ) => {
-                    damaged = true;
-                    surface.swap_buffers_with_damage(context, &[rect])
+            profiling::scope!("present");
+            let full = [0, 0, screen_px[0] as i32, screen_px[1] as i32];
+            match &mut self.presenter {
+                Presenter::Gdi { gdi, .. } => {
+                    let rect = damage.unwrap_or(full);
+                    if damage.is_some() {
+                        self.partial_presents += 1;
+                    } else {
+                        self.full_presents += 1;
+                    }
+                    if let Err(err) = gdi.present(&gl_ctx, rect) {
+                        perf::diag(&format!("gdi present failed: {err}"));
+                    }
                 }
-                _ => self.gl_surface.swap_buffers(&self.gl_context),
-            };
-            if let Err(err) = result {
-                perf::diag(&format!("swap_buffers failed: {err}"));
-            }
-            if damaged {
-                self.damage_swaps += 1;
-            } else {
-                self.full_swaps += 1;
+                Presenter::Swap { surface, context } => {
+                    unsafe {
+                        use glow::HasContext as _;
+                        gl_ctx.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    }
+                    self.full_presents += 1;
+                    if let Err(err) = surface.swap_buffers(context) {
+                        perf::diag(&format!("swap_buffers failed: {err}"));
+                    }
+                }
             }
             if !self.painted {
                 self.painted = true;
                 perf::diag(&format!(
-                    "first frame swapped, cpu {:.2} ms",
+                    "first frame presented, cpu {:.2} ms",
                     self.last_cpu_ms.unwrap_or(0.0)
                 ));
             }
@@ -433,7 +757,7 @@ impl Active {
             .map(|output| output.repaint_delay)
             .unwrap_or(Duration::MAX);
         // An unchanged frame must not spin the loop at 100% CPU: if egui wants
-        // another immediate pass after we skipped the swap, retry shortly.
+        // another immediate pass after we skipped the present, retry shortly.
         if skip_present && delay < Duration::from_millis(8) {
             delay = Duration::from_millis(8);
         }
@@ -456,7 +780,7 @@ impl ApplicationHandler for Shell {
         match self.init(event_loop) {
             Ok(active) => self.active = Some(active),
             Err(err) => {
-                eprintln!("Gestor DB: no se pudo iniciar la ventana: {err}");
+                perf::diag(&format!("init failed: {err}"));
                 event_loop.exit();
             }
         }
@@ -481,12 +805,15 @@ impl ApplicationHandler for Shell {
                 return;
             }
             WindowEvent::Resized(size) => {
-                if let (Some(w), Some(h)) = (
-                    NonZeroU32::new(size.width.max(1)),
-                    NonZeroU32::new(size.height.max(1)),
-                ) {
-                    active.gl_surface.resize(&active.gl_context, w, h);
+                let w = NonZeroU32::new(size.width.max(1)).unwrap();
+                let h = NonZeroU32::new(size.height.max(1)).unwrap();
+                if let Presenter::Swap { surface, context } = &active.presenter {
+                    surface.resize(context, w, h);
                 }
+                active.force_full = true;
+            }
+            WindowEvent::Occluded(false) => {
+                active.force_full = true;
             }
             _ => {}
         }
@@ -501,6 +828,17 @@ impl ApplicationHandler for Shell {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
+        // Keep the offscreen target in sync with the window size while resizing.
+        let gl_ctx = active.painter.gl().clone();
+        if let Presenter::Gdi { gdi, .. } = &mut active.presenter {
+            let size = active.window.inner_size();
+            let target = [size.width.max(1), size.height.max(1)];
+            if gdi.fb_size != target {
+                gdi.resize(&gl_ctx, target);
+                active.last_screen_px = target;
+                active.force_full = true;
+            }
+        }
         match self.repaint_at {
             Some(at) if Instant::now() >= at => {
                 self.repaint_at = None;
@@ -514,8 +852,8 @@ impl ApplicationHandler for Shell {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(mut active) = self.active.take() {
             perf::diag(&format!(
-                "swaps: full={} damage={} skipped_frames={}",
-                active.full_swaps, active.damage_swaps, active.skipped_frames
+                "presents: full={} partial={} skipped_frames={}",
+                active.full_presents, active.partial_presents, active.skipped_frames
             ));
             active.painter.destroy();
         }
