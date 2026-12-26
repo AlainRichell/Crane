@@ -257,6 +257,13 @@ pub struct App {
     pub ctx: egui::Context,
     /// Set when F11 is pressed; the runtime shell applies it to the window.
     pub want_fullscreen_toggle: bool,
+    /// Window-bar requests consumed by the runtime shell each frame.
+    pub want_drag_window: bool,
+    pub want_minimize: bool,
+    pub want_maximize_toggle: bool,
+    pub want_close: bool,
+    /// Mirrored from the window so the title bar draws restore vs maximize.
+    pub window_maximized: bool,
     connections: Vec<ConnectionConfig>,
     selected: Option<u64>,
     dialog: Option<ConnectionDialog>,
@@ -287,6 +294,11 @@ impl App {
         Self {
             ctx,
             want_fullscreen_toggle: false,
+            want_drag_window: false,
+            want_minimize: false,
+            want_maximize_toggle: false,
+            want_close: false,
+            window_maximized: false,
             connections,
             selected: None,
             dialog: None,
@@ -657,29 +669,6 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                    {
-                        let painter = ui.painter();
-                        painter.rect_filled(mark, CornerRadius::same(3), p.accent);
-                        painter.text(
-                            mark.center(),
-                            Align2::CENTER_CENTER,
-                            "G",
-                            bold_font(11.0),
-                            Color32::WHITE,
-                        );
-                    }
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("Gestor DB")
-                            .font(bold_font(13.0))
-                            .color(p.text),
-                    );
-                    ui.add_space(10.0);
-                    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(sep, CornerRadius::ZERO, p.border);
-                    ui.add_space(6.0);
                     let new_btn = ui.add(egui::Button::new(
                         RichText::new("+  Nueva conexión…")
                             .font(font(12.5))
@@ -687,6 +676,62 @@ impl App {
                     ));
                     if new_btn.clicked() {
                         self.open_new_dialog();
+                    }
+                });
+            });
+    }
+
+    /// Custom 30 px title bar (VS Code style): brand, drag zone and the
+    /// minimize / maximize / close buttons, since the native caption is
+    /// hidden by the runtime's window proc.
+    fn title_bar(&mut self, ui: &mut Ui) {
+        let p = palette();
+        egui::Panel::top("titlebar")
+            .resizable(false)
+            .exact_size(30.0)
+            .frame(egui::Frame::NONE.fill(p.chrome))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.horizontal(|ui| {
+                    let btns_w = 44.0 * 3.0;
+                    let left_w = (ui.available_width() - btns_w).max(0.0);
+                    let (bar, resp) =
+                        ui.allocate_exact_size(Vec2::new(left_w, 30.0), Sense::click_and_drag());
+                    let painter = ui.painter();
+                    let mark = Rect::from_min_size(
+                        Pos2::new(bar.left() + 9.0, bar.center().y - 8.0),
+                        Vec2::splat(16.0),
+                    );
+                    painter.rect_filled(mark, CornerRadius::same(3), p.accent);
+                    painter.text(
+                        mark.center(),
+                        Align2::CENTER_CENTER,
+                        "G",
+                        bold_font(10.0),
+                        Color32::WHITE,
+                    );
+                    painter.text(
+                        Pos2::new(mark.right() + 7.0, bar.center().y),
+                        Align2::LEFT_CENTER,
+                        "Gestor DB",
+                        bold_font(11.5),
+                        p.text,
+                    );
+                    if resp.drag_started() {
+                        self.want_drag_window = true;
+                    }
+                    if resp.double_clicked() {
+                        self.want_maximize_toggle = true;
+                    }
+                    let restore = self.window_maximized;
+                    if win_btn(ui, WinBtn::Minimize) {
+                        self.want_minimize = true;
+                    }
+                    if win_btn(ui, WinBtn::Maximize { restore }) {
+                        self.want_maximize_toggle = true;
+                    }
+                    if win_btn(ui, WinBtn::Close) {
+                        self.want_close = true;
                     }
                 });
             });
@@ -1258,6 +1303,7 @@ impl App {
         }
         let events = ui.input(|i| i.events.len());
         self.poll_events();
+        self.title_bar(ui);
         self.toolbar(ui);
         self.status_bar(ui);
         self.sidebar(ui);
@@ -1274,6 +1320,76 @@ impl App {
             ui.ctx().pixels_per_point(),
         );
     }
+}
+
+#[derive(Clone, Copy)]
+enum WinBtn {
+    Minimize,
+    Maximize { restore: bool },
+    Close,
+}
+
+/// Caption button for the custom title bar: 44x30 hit area, hover plate and
+/// a 1 px glyph drawn with the painter.
+fn win_btn(ui: &mut Ui, kind: WinBtn) -> bool {
+    let p = palette();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 30.0), Sense::click());
+    let close = matches!(kind, WinBtn::Close);
+    if resp.hovered() {
+        let bg = if close {
+            Color32::from_rgb(232, 17, 35)
+        } else {
+            p.hover
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+    }
+    let col = if close && resp.hovered() {
+        Color32::WHITE
+    } else {
+        p.text
+    };
+    let stroke = Stroke::new(1.1, col);
+    let painter = ui.painter();
+    let c = rect.center();
+    match kind {
+        WinBtn::Minimize => {
+            painter.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], stroke);
+        }
+        WinBtn::Maximize { restore: false } => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(9.0, 9.0)),
+                CornerRadius::same(1),
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        WinBtn::Maximize { restore: true } => {
+            painter.rect_stroke(
+                Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 4.5), Vec2::splat(7.0)),
+                CornerRadius::same(1),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_size(Pos2::new(c.x - 1.5, c.y - 1.5), Vec2::splat(7.0)),
+                CornerRadius::same(1),
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        WinBtn::Close => {
+            let d = 4.6;
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+                stroke,
+            );
+        }
+    }
+    resp.clicked()
 }
 
 // ----- sidebar rows --------------------------------------------------------
@@ -3085,6 +3201,11 @@ mod full_frame_bench {
         App {
             ctx,
             want_fullscreen_toggle: false,
+            want_drag_window: false,
+            want_minimize: false,
+            want_maximize_toggle: false,
+            want_close: false,
+            window_maximized: false,
             connections: Vec::new(),
             selected: None,
             dialog: None,

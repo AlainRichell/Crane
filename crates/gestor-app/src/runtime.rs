@@ -15,9 +15,19 @@ use crate::soft::SoftRenderer;
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, RGBQUAD, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, RGBQUAD, SRCCOPY,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed,
+    SetWindowLongPtrW, SetWindowPos, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCCALCSIZE, WM_NCHITTEST,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -35,6 +45,7 @@ pub fn run(
         make_app: Some(make_app),
         active: None,
         repaint_at: None,
+        exit_requested: false,
     };
     event_loop
         .run_app(&mut shell)
@@ -46,6 +57,87 @@ struct Shell {
     make_app: Option<Box<dyn FnOnce(egui::Context, PerfLog) -> App>>,
     active: Option<Active>,
     repaint_at: Option<Instant>,
+    exit_requested: bool,
+}
+
+/// Original winit window proc, chained to from `window_proc`.
+static OLD_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Frameless title bar while keeping the native Win11 frame (shadow, rounded
+/// corners, snap): the client area swallows the caption via WM_NCCALCSIZE and
+/// hit-testing hands back resize edges instead of native chrome.
+unsafe extern "system" fn window_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    unsafe {
+    match msg {
+        WM_NCCALCSIZE if wp != 0 => {
+            if IsZoomed(hwnd) != 0 {
+                // Maximized: client = monitor work area, or the resize-border
+                // overhang would push content behind the screen edge.
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(mon, &mut mi) != 0 {
+                    let params = lp as *mut NCCALCSIZE_PARAMS;
+                    (*params).rgrc[0] = mi.rcWork;
+                }
+            }
+            0
+        }
+        WM_NCHITTEST => {
+            if IsZoomed(hwnd) != 0 {
+                return HTCLIENT as isize;
+            }
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let mut r = windows_sys::Win32::Foundation::RECT::default();
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return HTCLIENT as isize;
+            }
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            // Caption buttons block (3 x 44 pt, 30 pt tall): keep it client so
+            // its hit area never turns into a resize edge.
+            let bw = 132 * dpi / 96;
+            let bh = 30 * dpi / 96;
+            if x >= r.right - bw && y < r.top + bh && x < r.right - 3 && y > r.top + 3 {
+                return HTCLIENT as isize;
+            }
+            let bx = (GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)).max(6);
+            let by = (GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)).max(6);
+            let (left, right) = (x < r.left + bx, x >= r.right - bx);
+            let (top, bottom) = (y < r.top + by, y >= r.bottom - by);
+            let hit = match (left, right, top, bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => HTCLIENT,
+            };
+            hit as isize
+        }
+        _ => {
+            let old = OLD_WNDPROC.load(std::sync::atomic::Ordering::Relaxed);
+            if old == 0 {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            let f: unsafe extern "system" fn(
+                windows_sys::Win32::Foundation::HWND,
+                u32,
+                usize,
+                isize,
+            ) -> isize = std::mem::transmute(old);
+            CallWindowProcW(Some(f), hwnd, msg, wp, lp)
+        }
+    }
+    }
 }
 
 /// Window GDI surface: a memory DC with a top-down 32bpp DIB that the CPU
@@ -180,6 +272,7 @@ struct Active {
     stat_part_ms: f64,
     stat_part_area: f64,
     raster_threads: usize,
+    close_requested: bool,
 }
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -283,6 +376,24 @@ impl Shell {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             _ => return Err("not a Win32 window".into()),
         };
+        unsafe {
+            let old = GetWindowLongPtrW(hwnd as *mut _, GWLP_WNDPROC);
+            OLD_WNDPROC.store(old, std::sync::atomic::Ordering::Relaxed);
+            SetWindowLongPtrW(hwnd as *mut _, GWLP_WNDPROC, window_proc as usize as isize);
+            // Win11 rounded corners (ignored on older Windows).
+            let pref: i32 = 2;
+            DwmSetWindowAttribute(hwnd as *mut _, 33, &pref as *const i32 as *const _, 4);
+            // Recompute the frame so the client area covers the whole window.
+            SetWindowPos(
+                hwnd as *mut _,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
         let inner = window.inner_size();
         let screen_px = [inner.width.max(1), inner.height.max(1)];
         let gdi = GdiSurface::new(hwnd, screen_px)?;
@@ -335,6 +446,7 @@ impl Shell {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .clamp(2, 8),
+            close_requested: false,
         })
     }
 }
@@ -363,9 +475,23 @@ impl Active {
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         let ctx = self.app.ctx.clone();
         let last_cpu_ms = self.last_cpu_ms;
+        self.app.window_maximized = self.window.is_maximized();
         let full_output = ctx.run_ui(raw_input, |ui| {
             self.app.ui(ui, last_cpu_ms);
         });
+        if std::mem::take(&mut self.app.want_drag_window) {
+            let _ = self.window.drag_window();
+        }
+        if std::mem::take(&mut self.app.want_minimize) {
+            self.window.set_minimized(true);
+        }
+        if std::mem::take(&mut self.app.want_maximize_toggle) {
+            let max = self.window.is_maximized();
+            self.window.set_maximized(!max);
+        }
+        if std::mem::take(&mut self.app.want_close) {
+            self.close_requested = true;
+        }
         if std::mem::take(&mut self.app.want_fullscreen_toggle) {
             if self.window.fullscreen().is_some() {
                 self.window.set_fullscreen(None);
@@ -585,6 +711,15 @@ impl ApplicationHandler for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.close_requested)
+            || self.exit_requested
+        {
+            event_loop.exit();
+            return;
+        }
         let Some(active) = self.active.as_mut() else {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
