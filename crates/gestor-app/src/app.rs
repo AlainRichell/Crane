@@ -254,7 +254,7 @@ struct TableTab {
 }
 
 pub struct App {
-    ctx: egui::Context,
+    pub ctx: egui::Context,
     connections: Vec<ConnectionConfig>,
     selected: Option<u64>,
     dialog: Option<ConnectionDialog>,
@@ -1242,13 +1242,13 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Pure white (p.surface) so the central panel needs no fill quad.
+impl App {
+    /// Pure white (p.surface) so the central panel needs no fill quad.
+    pub fn clear_color(&self) -> [f32; 4] {
         [1.0, 1.0, 1.0, 1.0]
     }
 
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    pub fn ui(&mut self, ui: &mut Ui, cpu_ms: Option<f32>) {
         let started = std::time::Instant::now();
         let events = ui.input(|i| i.events.len());
         self.poll_events();
@@ -1258,7 +1258,6 @@ impl eframe::App for App {
         self.editor(ui);
         self.dialogs(ui.ctx());
         let ui_ms = started.elapsed().as_secs_f32() * 1000.0;
-        let cpu_ms = frame.info().cpu_usage.map(|s| s * 1000.0);
         let screen = ui.max_rect();
         self.perf.frame_time(
             ui_ms,
