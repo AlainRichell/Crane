@@ -238,6 +238,27 @@ impl PerfLog {
     }
 }
 
+/// Append a diagnostic line to `%APPDATA%\GestorDB\crash.log`. Release builds
+/// are `windows_subsystem = "windows"`, so stderr is invisible: startup errors
+/// and panics must land in a file to be debugged.
+pub fn diag(message: &str) {
+    let dir = log_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("crash.log"))
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+pub fn reset_diag() {
+    let dir = log_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("crash.log"), "");
+}
+
 fn log_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         return PathBuf::from(appdata).join("GestorDB");

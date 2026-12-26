@@ -59,6 +59,7 @@ struct Active {
     /// Render time (UI + tessellation + GL submit, before the swap wait) of the
     /// previous frame, the same figure eframe exposes as `cpu_usage`.
     last_cpu_ms: Option<f32>,
+    painted: bool,
 }
 
 fn gl_info(gl: &glow::Context) -> String {
@@ -78,8 +79,12 @@ impl Shell {
         match self.init_with(event_loop, ApiPreference::PreferEgl) {
             Ok(active) => Ok(active),
             Err(err) => {
-                eprintln!("EGL (ANGLE) path failed, falling back to WGL: {err}");
-                self.init_with(event_loop, ApiPreference::FallbackEgl)
+                perf::diag(&format!("EGL (ANGLE) path failed: {err}"));
+                let result = self.init_with(event_loop, ApiPreference::FallbackEgl);
+                if let Err(err) = &result {
+                    perf::diag(&format!("WGL fallback also failed: {err}"));
+                }
+                result
             }
         }
     }
@@ -109,6 +114,7 @@ impl Shell {
                 },
             )
             .map_err(|e| format!("glutin display: {e}"))?;
+        perf::diag(&format!("display ok ({preference:?})"));
         let window = window.ok_or_else(|| "window creation failed".to_owned())?;
         let raw_handle = window
             .window_handle()
@@ -127,6 +133,7 @@ impl Shell {
             created = unsafe { gl_display.create_context(&gl_config, &context_attrs[1]) };
         }
         let not_current = created.map_err(|e| format!("GL context: {e}"))?;
+        perf::diag("context ok");
 
         let size = window.inner_size();
         let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
@@ -140,12 +147,14 @@ impl Shell {
             .make_current(&gl_surface)
             .map_err(|e| format!("make_current: {e}"))?;
         let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::DontWait);
+        perf::diag("surface ok");
 
         let gl = Arc::new(unsafe {
             glow::Context::from_loader_function_cstr(|name| gl_display.get_proc_address(name))
         });
         let painter = egui_glow::Painter::new(gl.clone(), "", None, false)
             .map_err(|e| format!("egui_glow painter: {e}"))?;
+        perf::diag(&format!("painter ok | {}", gl_info(&gl)));
 
         let egui_winit = egui_winit::State::new(
             self.egui_ctx.clone(),
@@ -168,6 +177,7 @@ impl Shell {
             self.egui_ctx.clone(),
             perf,
         );
+        perf::diag("app created");
 
         window.request_redraw();
         Ok(Active {
@@ -178,6 +188,7 @@ impl Shell {
             egui_winit,
             app,
             last_cpu_ms: None,
+            painted: false,
         })
     }
 }
@@ -218,7 +229,11 @@ impl Active {
         );
         self.last_cpu_ms = Some(frame_started.elapsed().as_secs_f32() * 1000.0);
         if let Err(err) = self.gl_surface.swap_buffers(&self.gl_context) {
-            eprintln!("swap_buffers failed: {err}");
+            perf::diag(&format!("swap_buffers failed: {err}"));
+        }
+        if !self.painted {
+            self.painted = true;
+            perf::diag(&format!("first frame swapped, cpu {:.2} ms", self.last_cpu_ms.unwrap_or(0.0)));
         }
 
         let delay = viewport_output

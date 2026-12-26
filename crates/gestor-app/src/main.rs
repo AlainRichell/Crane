@@ -12,13 +12,17 @@ mod ui;
 use eframe::egui;
 
 fn main() {
+    perf::reset_diag();
+    std::panic::set_hook(Box::new(|info| {
+        perf::diag(&format!("PANIC {info}"));
+    }));
     let ctx = egui::Context::default();
     theme::install(&ctx);
     if let Err(err) = runtime::run(
         ctx,
         Box::new(|ctx, perf| app::App::new(ctx, perf)),
     ) {
-        eprintln!("Gestor DB: {err}");
+        perf::diag(&format!("runtime error: {err}"));
         std::process::exit(1);
     }
 }
