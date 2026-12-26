@@ -928,10 +928,9 @@ impl App {
     }
 
     fn editor(&mut self, ui: &mut Ui) {
-        let p = palette();
-        egui::CentralPanel::no_frame()
-            .frame(egui::Frame::NONE.fill(p.surface))
-            .show(ui, |ui| {
+        // No frame fill: the white work surface comes from the GL clear
+        // (`App::clear_color`), saving a full-window blended quad every frame.
+        egui::CentralPanel::no_frame().show(ui, |ui| {
                 self.builder_bar(ui);
                 if self.tabs.is_empty() {
                     self.empty_workspace(ui);
@@ -944,7 +943,7 @@ impl App {
                         self.tab_body(ui);
                     });
                 }
-            });
+        });
     }
 
     fn builder_bar(&mut self, ui: &mut Ui) {
@@ -1244,6 +1243,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Pure white (p.surface) so the central panel needs no fill quad.
+        [1.0, 1.0, 1.0, 1.0]
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let started = std::time::Instant::now();
         let events = ui.input(|i| i.events.len());
