@@ -282,6 +282,7 @@ pub struct App {
     tabs: Vec<TableTab>,
     active_tab: Option<u64>,
     next_tab_id: u64,
+    conn_icons: ConnIcons,
     perf: PerfLog,
 }
 
@@ -291,6 +292,7 @@ impl App {
         let (connections, warning) = store::load();
         let mut passwords = secrets::load();
         passwords.retain(|id, _| connections.iter().any(|c| c.id == *id));
+        let conn_icons = ConnIcons::load(&ctx);
         Self {
             ctx,
             want_fullscreen_toggle: false,
@@ -315,6 +317,7 @@ impl App {
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 1,
+            conn_icons,
             perf,
         }
     }
@@ -830,8 +833,14 @@ impl App {
                                 .cloned()
                                 .unwrap_or(ConnState::Idle);
                             let expanded = self.expanded_conns.contains(&id);
-                            let (resp, rect) =
-                                conn_row(ui, conn, self.selected == Some(id), expanded, &state);
+                            let (resp, rect) = conn_row(
+                                ui,
+                                conn,
+                                self.selected == Some(id),
+                                expanded,
+                                &state,
+                                &self.conn_icons,
+                            );
                             let on_chevron = resp
                                 .interact_pointer_pos()
                                 .map(|pos| pos.x <= rect.min.x + 20.0)
@@ -1400,6 +1409,7 @@ fn conn_row(
     selected: bool,
     expanded: bool,
     state: &ConnState,
+    icons: &ConnIcons,
 ) -> (egui::Response, Rect) {
     let p = palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
@@ -1421,10 +1431,10 @@ fn conn_row(
         p.muted,
     );
     let icon = Rect::from_min_size(
-        Pos2::new(rect.min.x + 24.0, rect.min.y + 15.0 - 7.0),
-        Vec2::new(16.0, 14.0),
+        Pos2::new((rect.min.x + 22.0).round(), (rect.min.y + 6.0).round()),
+        Vec2::splat(18.0),
     );
-    paint_connection_icon(painter, icon, p.border_strong, theme::engine_color(conn.kind));
+    paint_connection_icon(painter, icon, icons.get(conn.kind));
     let tx = rect.min.x + 48.0;
     painter.text(
         Pos2::new(tx, rect.min.y + 15.0),
@@ -1480,10 +1490,10 @@ fn db_row(ui: &mut Ui, name: &str, expanded: bool) -> (egui::Response, Rect) {
         p.muted,
     );
     let icon = Rect::from_min_size(
-        Pos2::new(rect.min.x + 40.0, rect.center().y - 5.5),
-        Vec2::new(10.0, 11.0),
+        Pos2::new(rect.min.x + 40.0, rect.center().y - 6.5),
+        Vec2::new(11.0, 13.0),
     );
-    paint_database_icon(painter, icon, p.border_strong);
+    paint_database_icon(painter, icon, p.muted);
     painter.text(
         Pos2::new(rect.min.x + 56.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -1559,24 +1569,69 @@ fn paint_table_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.vline(rect.min.x + 3.5, hy..=rect.max.y, stroke);
 }
 
-/// Server-rack outline with LEDs in the engine colour (connection rows).
-fn paint_connection_icon(painter: &Painter, rect: Rect, color: Color32, led: Color32) {
-    let stroke = Stroke::new(1.0, color);
-    painter.rect_stroke(rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
-    let mid = (rect.min.y + rect.max.y) * 0.5;
-    painter.hline(rect.min.x..=rect.max.x, mid, stroke);
-    let lx = rect.min.x + 4.0;
-    painter.circle_filled(Pos2::new(lx, (rect.min.y + mid) * 0.5), 1.3, led);
-    painter.circle_filled(Pos2::new(lx, (mid + rect.max.y) * 0.5), 1.3, led);
+/// Official engine logos (18x18 straight-alpha bitmaps under `conn_icons/`),
+/// registered once per context as egui textures and drawn at row size.
+const ICON_MYSQL: &[u8] = include_bytes!("conn_icons/mysql.rgba");
+const ICON_POSTGRESQL: &[u8] = include_bytes!("conn_icons/postgresql.rgba");
+const ICON_SQLITE: &[u8] = include_bytes!("conn_icons/sqlite.rgba");
+const ICON_SQLSERVER: &[u8] = include_bytes!("conn_icons/sqlserver.rgba");
+
+struct ConnIcons {
+    mysql: egui::TextureHandle,
+    postgresql: egui::TextureHandle,
+    sqlite: egui::TextureHandle,
+    sqlserver: egui::TextureHandle,
 }
 
-/// Cylinder outline (database rows), same stroke style as the table icon.
+impl ConnIcons {
+    fn load(ctx: &egui::Context) -> Self {
+        Self {
+            mysql: load_conn_icon(ctx, "conn_icon_mysql", ICON_MYSQL),
+            postgresql: load_conn_icon(ctx, "conn_icon_postgresql", ICON_POSTGRESQL),
+            sqlite: load_conn_icon(ctx, "conn_icon_sqlite", ICON_SQLITE),
+            sqlserver: load_conn_icon(ctx, "conn_icon_sqlserver", ICON_SQLSERVER),
+        }
+    }
+
+    fn get(&self, kind: DriverKind) -> &egui::TextureHandle {
+        match kind {
+            DriverKind::MySql => &self.mysql,
+            DriverKind::PostgreSql => &self.postgresql,
+            DriverKind::Sqlite => &self.sqlite,
+            DriverKind::SqlServer => &self.sqlserver,
+        }
+    }
+}
+
+fn load_conn_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let pixels: Vec<Color32> = bytes
+        .chunks_exact(4)
+        .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    let image = egui::ColorImage {
+        size: [18, 18],
+        source_size: egui::vec2(18.0, 18.0),
+        pixels,
+    };
+    ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+}
+
+fn paint_connection_icon(painter: &Painter, rect: Rect, tex: &egui::TextureHandle) {
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+/// Database cylinder with stacked disk rings (same stroke style as the table icon).
 fn paint_database_icon(painter: &Painter, rect: Rect, color: Color32) {
     use std::f32::consts::{PI, TAU};
-    let stroke = Stroke::new(1.0, color);
+    let stroke = Stroke::new(1.3, color);
     let cx = rect.center().x;
     let rx = rect.width() * 0.5;
-    let ry = 2.0;
+    let ry = 2.1;
     let top = rect.min.y + ry;
     let bot = rect.max.y - ry;
     let arc = |cy: f32, a0: f32, a1: f32, n: usize| -> Vec<Pos2> {
@@ -1587,12 +1642,13 @@ fn paint_database_icon(painter: &Painter, rect: Rect, color: Color32) {
             })
             .collect()
     };
-    let mut top_pts = arc(top, 0.0, TAU, 20);
+    let mut top_pts = arc(top, 0.0, TAU, 24);
     top_pts.push(top_pts[0]);
     painter.line(top_pts, stroke);
     painter.vline(cx - rx, top..=bot, stroke);
     painter.vline(cx + rx, top..=bot, stroke);
-    painter.line(arc(bot, 0.0, PI, 12), stroke);
+    painter.line(arc(bot, 0.0, PI, 14), stroke);
+    painter.line(arc(top + (bot - top) * 0.5, 0.0, PI, 14), stroke);
 }
 
 // ----- query builder strip --------------------------------------------------
@@ -3235,6 +3291,7 @@ mod full_frame_bench {
 
     fn make_app(ctx: egui::Context, tab: TableTab) -> App {
         let (event_tx, event_rx) = channel();
+        let conn_icons = ConnIcons::load(&ctx);
         App {
             ctx,
             want_fullscreen_toggle: false,
@@ -3259,6 +3316,7 @@ mod full_frame_bench {
             tabs: vec![tab],
             active_tab: Some(1),
             next_tab_id: 2,
+            conn_icons,
             perf: PerfLog::disabled(),
         }
     }

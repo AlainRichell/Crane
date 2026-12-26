@@ -4,7 +4,6 @@
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, Vec2,
 };
-use gestor_core::DriverKind;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -60,15 +59,6 @@ pub fn bold_font(size: f32) -> FontId {
 
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
-}
-
-pub fn engine_color(kind: DriverKind) -> Color32 {
-    match kind {
-        DriverKind::MySql => Color32::from_rgb(0x1F, 0x7A, 0x8C),
-        DriverKind::PostgreSql => Color32::from_rgb(0x3D, 0x5A, 0x80),
-        DriverKind::Sqlite => Color32::from_rgb(0x4F, 0x7A, 0x2E),
-        DriverKind::SqlServer => Color32::from_rgb(0xA4, 0x4A, 0x2E),
-    }
 }
 
 pub fn install(ctx: &egui::Context) {
