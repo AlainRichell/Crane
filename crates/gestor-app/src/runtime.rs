@@ -257,6 +257,14 @@ impl Active {
         let full_output = ctx.run_ui(raw_input, |ui| {
             self.app.ui(ui, last_cpu_ms);
         });
+        if std::mem::take(&mut self.app.want_fullscreen_toggle) {
+            if self.window.fullscreen().is_some() {
+                self.window.set_fullscreen(None);
+            } else {
+                self.window
+                    .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+        }
         let egui::FullOutput {
             platform_output,
             mut textures_delta,

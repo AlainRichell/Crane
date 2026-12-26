@@ -255,6 +255,8 @@ struct TableTab {
 
 pub struct App {
     pub ctx: egui::Context,
+    /// Set when F11 is pressed; the runtime shell applies it to the window.
+    pub want_fullscreen_toggle: bool,
     connections: Vec<ConnectionConfig>,
     selected: Option<u64>,
     dialog: Option<ConnectionDialog>,
@@ -284,6 +286,7 @@ impl App {
         passwords.retain(|id, _| connections.iter().any(|c| c.id == *id));
         Self {
             ctx,
+            want_fullscreen_toggle: false,
             connections,
             selected: None,
             dialog: None,
@@ -1250,6 +1253,9 @@ impl App {
 
     pub fn ui(&mut self, ui: &mut Ui, cpu_ms: Option<f32>) {
         let started = std::time::Instant::now();
+        if ui.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.want_fullscreen_toggle = !self.want_fullscreen_toggle;
+        }
         let events = ui.input(|i| i.events.len());
         self.poll_events();
         self.toolbar(ui);
@@ -3061,6 +3067,7 @@ mod full_frame_bench {
         let (event_tx, event_rx) = channel();
         App {
             ctx,
+            want_fullscreen_toggle: false,
             connections: Vec::new(),
             selected: None,
             dialog: None,
