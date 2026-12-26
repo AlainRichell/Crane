@@ -279,7 +279,9 @@ impl Active {
             &textures_delta,
         );
         self.last_cpu_ms = Some(frame_started.elapsed().as_secs_f32() * 1000.0);
+        let mut presented = false;
         if self.last_presented != Some(fingerprint) {
+            presented = true;
             self.last_presented = Some(fingerprint);
             // Let the driver know we are about to present (no-op on Windows).
             self.window.pre_present_notify();
@@ -303,10 +305,15 @@ impl Active {
             }
         }
 
-        let delay = viewport_output
+        let mut delay = viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|output| output.repaint_delay)
             .unwrap_or(Duration::MAX);
+        // An unchanged frame must not spin the loop at 100% CPU: if egui wants
+        // another immediate pass after we skipped the swap, retry shortly.
+        if !presented && delay < Duration::from_millis(8) {
+            delay = Duration::from_millis(8);
+        }
         *repaint_at = if delay.is_zero() {
             self.window.request_redraw();
             None
