@@ -60,60 +60,99 @@ struct Active {
     /// previous frame, the same figure eframe exposes as `cpu_usage`.
     last_cpu_ms: Option<f32>,
     painted: bool,
-    /// Fingerprint of the last frame actually submitted to the GPU. Mouse moves
-    /// that do not change the picture skip clear/paint/swap: presenting a
-    /// window costs ~5.5 ns per window pixel in DWM on this machine, so an
-    /// identical frame is pure latency.
-    last_presented: Option<u64>,
+    /// Per-primitive signatures of the last presented frame; frames identical
+    /// to it skip clear/paint/swap, frames that differ only in a small area
+    /// present just that rectangle (EGL swap-with-damage). Presenting a window
+    /// costs several ns per window pixel in DWM on this machine.
+    last_sigs: Vec<PrimSig>,
+    last_screen_px: [u32; 2],
+    full_swaps: u64,
+    damage_swaps: u64,
+    skipped_frames: u64,
 }
 
-fn frame_fingerprint(
-    primitives: &[egui::ClippedPrimitive],
-    screen_px: [u32; 2],
-    pixels_per_point: f32,
-    textures_delta: &egui::TexturesDelta,
-) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    let mut mix = |v: u64| {
-        hash ^= v;
-        hash = hash.wrapping_mul(0x100000001b3);
-    };
-    mix(u64::from(screen_px[0]) << 32 | u64::from(screen_px[1]));
-    mix(u64::from(pixels_per_point.to_bits()));
-    mix(textures_delta.set.len() as u64);
-    mix(textures_delta.free.len() as u64);
-    mix(primitives.len() as u64);
-    for prim in primitives {
-        match &prim.primitive {
-            egui::epaint::Primitive::Mesh(mesh) => {
-                mix(1);
-                mix(match mesh.texture_id {
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+fn fnv(mut hash: u64, value: u64) -> u64 {
+    hash ^= value;
+    hash.wrapping_mul(FNV_PRIME)
+}
+
+/// Per-primitive fingerprint and screen-space bounds (points): enough to tell
+/// which part of the window changed between two frames.
+#[derive(Clone, Copy, PartialEq)]
+struct PrimSig {
+    hash: u64,
+    rect: [f32; 4],
+}
+
+fn prim_sig(prim: &egui::ClippedPrimitive) -> PrimSig {
+    let mut hash = FNV_OFFSET;
+    let clip = prim.clip_rect;
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    match &prim.primitive {
+        egui::epaint::Primitive::Mesh(mesh) => {
+            hash = fnv(
+                hash,
+                match mesh.texture_id {
                     egui::TextureId::Managed(id) => id,
                     egui::TextureId::User(id) => id | (1 << 63),
-                });
-                mix(mesh.vertices.len() as u64);
-                mix(mesh.indices.len() as u64);
-                for v in &mesh.vertices {
-                    mix(u64::from(v.pos.x.to_bits()) << 32 | u64::from(v.pos.y.to_bits()));
-                    mix(u64::from(v.uv.x.to_bits()) << 32 | u64::from(v.uv.y.to_bits()));
-                    mix(u64::from(u32::from_le_bytes(v.color.to_array())));
-                }
-                for i in &mesh.indices {
-                    mix(u64::from(*i));
-                }
+                },
+            );
+            hash = fnv(hash, mesh.vertices.len() as u64);
+            for v in &mesh.vertices {
+                hash = fnv(
+                    hash,
+                    u64::from(v.pos.x.to_bits()) << 32 | u64::from(v.pos.y.to_bits()),
+                );
+                hash = fnv(
+                    hash,
+                    u64::from(v.uv.x.to_bits()) << 32 | u64::from(v.uv.y.to_bits()),
+                );
+                hash = fnv(hash, u64::from(u32::from_le_bytes(v.color.to_array())));
+                min_x = min_x.min(v.pos.x);
+                max_x = max_x.max(v.pos.x);
+                min_y = min_y.min(v.pos.y);
+                max_y = max_y.max(v.pos.y);
             }
-            egui::epaint::Primitive::Callback(cb) => {
-                mix(2);
-                mix(cb.rect.min.x.to_bits() as u64);
-                mix(cb.rect.min.y.to_bits() as u64);
+            for i in &mesh.indices {
+                hash = fnv(hash, u64::from(*i));
             }
         }
-        mix(prim.clip_rect.min.x.to_bits() as u64);
-        mix(prim.clip_rect.min.y.to_bits() as u64);
-        mix(prim.clip_rect.max.x.to_bits() as u64);
-        mix(prim.clip_rect.max.y.to_bits() as u64);
+        egui::epaint::Primitive::Callback(cb) => {
+            hash = fnv(hash, 2);
+            hash = fnv(
+                hash,
+                u64::from(cb.rect.min.x.to_bits()) << 32 | u64::from(cb.rect.min.y.to_bits()),
+            );
+            min_x = cb.rect.min.x;
+            min_y = cb.rect.min.y;
+            max_x = cb.rect.max.x;
+            max_y = cb.rect.max.y;
+        }
     }
-    hash
+    hash = fnv(
+        hash,
+        u64::from(clip.min.x.to_bits()) << 32 | u64::from(clip.min.y.to_bits()),
+    );
+    hash = fnv(
+        hash,
+        u64::from(clip.max.x.to_bits()) << 32 | u64::from(clip.max.y.to_bits()),
+    );
+    let rect = [
+        min_x.max(clip.min.x),
+        min_y.max(clip.min.y),
+        max_x.min(clip.max.x),
+        max_y.min(clip.max.y),
+    ];
+    let rect = if rect[0] < rect[2] && rect[1] < rect[3] {
+        rect
+    } else {
+        [0.0; 4]
+    };
+    PrimSig { hash, rect }
 }
 
 fn gl_info(gl: &glow::Context) -> String {
@@ -243,7 +282,11 @@ impl Shell {
             app,
             last_cpu_ms: None,
             painted: false,
-            last_presented: None,
+            last_sigs: Vec::new(),
+            last_screen_px: [0, 0],
+            full_swaps: 0,
+            damage_swaps: 0,
+            skipped_frames: 0,
         })
     }
 }
@@ -280,17 +323,69 @@ impl Active {
         let screen_px = [size.width.max(1), size.height.max(1)];
         let primitives = ctx.tessellate(shapes, pixels_per_point);
 
-        let fingerprint = frame_fingerprint(
-            &primitives,
-            screen_px,
-            pixels_per_point,
-            &textures_delta,
-        );
+        let sigs: Vec<PrimSig> = primitives.iter().map(prim_sig).collect();
+        let textures_dirty = !textures_delta.set.is_empty() || !textures_delta.free.is_empty();
+
+        // Classify the frame: identical (skip all GL work), small change (swap
+        // only the changed rectangle), or full present.
+        let mut skip_present = false;
+        let mut damage_px: Option<glutin::surface::Rect> = None;
+        if !textures_dirty
+            && self.last_screen_px == screen_px
+            && self.last_sigs.len() == sigs.len()
+        {
+            let mut changed: Option<(usize, usize)> = None;
+            for (i, (new, old)) in sigs.iter().zip(&self.last_sigs).enumerate() {
+                if new != old {
+                    changed = Some(match changed {
+                        None => (i, i),
+                        Some((first, _)) => (first, i),
+                    });
+                }
+            }
+            match changed {
+                None => skip_present = true,
+                Some((first, last)) => {
+                    let (mut x0, mut x1) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for i in first..=last {
+                        for r in [sigs[i].rect, self.last_sigs[i].rect] {
+                            if r[0] < r[2] && r[1] < r[3] {
+                                x0 = x0.min(r[0]);
+                                y0 = y0.min(r[1]);
+                                x1 = x1.max(r[2]);
+                                y1 = y1.max(r[3]);
+                            }
+                        }
+                    }
+                    if x0 < x1 && y0 < y1 {
+                        let x = ((x0 * pixels_per_point).floor() as i32 - 2).max(0);
+                        let y = ((y0 * pixels_per_point).floor() as i32 - 2).max(0);
+                        let right =
+                            ((x1 * pixels_per_point).ceil() as i32 + 2).min(screen_px[0] as i32);
+                        let bottom =
+                            ((y1 * pixels_per_point).ceil() as i32 + 2).min(screen_px[1] as i32);
+                        let w = right - x;
+                        let h = bottom - y;
+                        let area = f64::from(w.max(0)) * f64::from(h.max(0));
+                        let window_area =
+                            f64::from(screen_px[0]) * f64::from(screen_px[1]);
+                        if w > 0 && h > 0 && area < 0.6 * window_area {
+                            damage_px = Some(glutin::surface::Rect {
+                                x,
+                                y,
+                                width: w,
+                                height: h,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         self.last_cpu_ms = Some(frame_started.elapsed().as_secs_f32() * 1000.0);
-        let mut presented = false;
-        if self.last_presented != Some(fingerprint) {
-            presented = true;
-            self.last_presented = Some(fingerprint);
+        self.last_screen_px = screen_px;
+        if !skip_present {
             // Let the driver know we are about to present (no-op on Windows).
             self.window.pre_present_notify();
             self.painter.clear(screen_px, self.app.clear_color());
@@ -301,8 +396,25 @@ impl Active {
                 &mut textures_delta,
             );
             profiling::scope!("swap_buffers");
-            if let Err(err) = self.gl_surface.swap_buffers(&self.gl_context) {
+            let mut damaged = false;
+            let result = match (damage_px, &self.gl_surface, &self.gl_context) {
+                (
+                    Some(rect),
+                    glutin::surface::Surface::Egl(surface),
+                    glutin::context::PossiblyCurrentContext::Egl(context),
+                ) => {
+                    damaged = true;
+                    surface.swap_buffers_with_damage(context, &[rect])
+                }
+                _ => self.gl_surface.swap_buffers(&self.gl_context),
+            };
+            if let Err(err) = result {
                 perf::diag(&format!("swap_buffers failed: {err}"));
+            }
+            if damaged {
+                self.damage_swaps += 1;
+            } else {
+                self.full_swaps += 1;
             }
             if !self.painted {
                 self.painted = true;
@@ -311,7 +423,10 @@ impl Active {
                     self.last_cpu_ms.unwrap_or(0.0)
                 ));
             }
+        } else {
+            self.skipped_frames += 1;
         }
+        self.last_sigs = sigs;
 
         let mut delay = viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -319,7 +434,7 @@ impl Active {
             .unwrap_or(Duration::MAX);
         // An unchanged frame must not spin the loop at 100% CPU: if egui wants
         // another immediate pass after we skipped the swap, retry shortly.
-        if !presented && delay < Duration::from_millis(8) {
+        if skip_present && delay < Duration::from_millis(8) {
             delay = Duration::from_millis(8);
         }
         *repaint_at = if delay.is_zero() {
@@ -398,6 +513,10 @@ impl ApplicationHandler for Shell {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(mut active) = self.active.take() {
+            perf::diag(&format!(
+                "swaps: full={} damage={} skipped_frames={}",
+                active.full_swaps, active.damage_swaps, active.skipped_frames
+            ));
             active.painter.destroy();
         }
     }
