@@ -71,15 +71,6 @@ pub fn engine_color(kind: DriverKind) -> Color32 {
     }
 }
 
-pub fn engine_code(kind: DriverKind) -> &'static str {
-    match kind {
-        DriverKind::MySql => "MY",
-        DriverKind::PostgreSql => "PG",
-        DriverKind::Sqlite => "SL",
-        DriverKind::SqlServer => "MS",
-    }
-}
-
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     let p = palette();

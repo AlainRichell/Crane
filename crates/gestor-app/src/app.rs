@@ -1420,15 +1420,11 @@ fn conn_row(
         expanded,
         p.muted,
     );
-    let badge = Rect::from_min_size(Pos2::new(rect.min.x + 20.0, rect.min.y + 11.0), Vec2::splat(22.0));
-    painter.rect_filled(badge, CornerRadius::same(3), theme::engine_color(conn.kind));
-    painter.text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        theme::engine_code(conn.kind),
-        bold_font(9.0),
-        Color32::WHITE,
+    let icon = Rect::from_min_size(
+        Pos2::new(rect.min.x + 24.0, rect.min.y + 15.0 - 7.0),
+        Vec2::new(16.0, 14.0),
     );
+    paint_connection_icon(painter, icon, p.border_strong, theme::engine_color(conn.kind));
     let tx = rect.min.x + 48.0;
     painter.text(
         Pos2::new(tx, rect.min.y + 15.0),
@@ -1483,8 +1479,13 @@ fn db_row(ui: &mut Ui, name: &str, expanded: bool) -> (egui::Response, Rect) {
         expanded,
         p.muted,
     );
+    let icon = Rect::from_min_size(
+        Pos2::new(rect.min.x + 40.0, rect.center().y - 5.5),
+        Vec2::new(10.0, 11.0),
+    );
+    paint_database_icon(painter, icon, p.border_strong);
     painter.text(
-        Pos2::new(rect.min.x + 40.0, rect.center().y),
+        Pos2::new(rect.min.x + 56.0, rect.center().y),
         Align2::LEFT_CENTER,
         name,
         font(12.0),
@@ -1556,6 +1557,42 @@ fn paint_table_icon(painter: &Painter, rect: Rect, color: Color32) {
     let hy = rect.min.y + 3.5;
     painter.hline(rect.min.x..=rect.max.x, hy, stroke);
     painter.vline(rect.min.x + 3.5, hy..=rect.max.y, stroke);
+}
+
+/// Server-rack outline with LEDs in the engine colour (connection rows).
+fn paint_connection_icon(painter: &Painter, rect: Rect, color: Color32, led: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    painter.rect_stroke(rect, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    let mid = (rect.min.y + rect.max.y) * 0.5;
+    painter.hline(rect.min.x..=rect.max.x, mid, stroke);
+    let lx = rect.min.x + 4.0;
+    painter.circle_filled(Pos2::new(lx, (rect.min.y + mid) * 0.5), 1.3, led);
+    painter.circle_filled(Pos2::new(lx, (mid + rect.max.y) * 0.5), 1.3, led);
+}
+
+/// Cylinder outline (database rows), same stroke style as the table icon.
+fn paint_database_icon(painter: &Painter, rect: Rect, color: Color32) {
+    use std::f32::consts::{PI, TAU};
+    let stroke = Stroke::new(1.0, color);
+    let cx = rect.center().x;
+    let rx = rect.width() * 0.5;
+    let ry = 2.0;
+    let top = rect.min.y + ry;
+    let bot = rect.max.y - ry;
+    let arc = |cy: f32, a0: f32, a1: f32, n: usize| -> Vec<Pos2> {
+        (0..=n)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                Pos2::new(cx + rx * a.cos(), cy + ry * a.sin())
+            })
+            .collect()
+    };
+    let mut top_pts = arc(top, 0.0, TAU, 20);
+    top_pts.push(top_pts[0]);
+    painter.line(top_pts, stroke);
+    painter.vline(cx - rx, top..=bot, stroke);
+    painter.vline(cx + rx, top..=bot, stroke);
+    painter.line(arc(bot, 0.0, PI, 12), stroke);
 }
 
 // ----- query builder strip --------------------------------------------------
