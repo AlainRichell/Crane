@@ -32,6 +32,195 @@ struct Canvas {
     width: i32,
 }
 
+
+fn tex_key(id: TextureId) -> u64 {
+    match id {
+        TextureId::Managed(id) => id,
+        TextureId::User(id) => id | (1 << 63),
+    }
+}
+
+impl SoftRenderer {
+    pub fn new(pixels: *mut u8, width: i32, height: i32) -> Self {
+        Self {
+            pixels,
+            width,
+            height,
+            textures: HashMap::new(),
+        }
+    }
+
+    pub fn set_target(&mut self, pixels: *mut u8, width: i32, height: i32) {
+        self.pixels = pixels;
+        self.width = width;
+        self.height = height;
+    }
+
+    /// Mirror egui_glow's texture bookkeeping: `pos.is_none()` replaces the
+    /// whole texture, `Some(pos)` patches a sub-rectangle; `free` drops them.
+    pub fn apply_textures(&mut self, delta: &TexturesDelta) {
+        for (id, deltas) in &delta.set {
+            let key = tex_key(*id);
+            let tex = self.textures.entry(key).or_insert_with(|| Texture {
+                w: 0,
+                h: 0,
+                px: Vec::new(),
+                linear: true,
+                alpha_mask: true,
+            });
+            for image_delta in deltas {
+                let egui::ImageData::Color(image) = &image_delta.image;
+                tex.linear = matches!(
+                    image_delta.options.magnification,
+                    egui::TextureFilter::Linear
+                );
+                let mask_ok = image.pixels.iter().all(|c| {
+                    let a = c.to_array();
+                    a[0] == a[3] && a[1] == a[3] && a[2] == a[3]
+                });
+                match image_delta.pos {
+                    None => {
+                        tex.w = image.size[0];
+                        tex.h = image.size[1];
+                        tex.px = image.pixels.clone();
+                        tex.alpha_mask = mask_ok;
+                    }
+                    Some([px, py]) => {
+                        let [w, h] = image.size;
+                        if px + w <= tex.w && py + h <= tex.h {
+                            for row in 0..h {
+                                let dst = (py + row) * tex.w + px;
+                                tex.px[dst..dst + w]
+                                    .copy_from_slice(&image.pixels[row * w..(row + 1) * w]);
+                            }
+                        }
+                        tex.alpha_mask &= mask_ok;
+                    }
+                }
+            }
+        }
+        for id in &delta.free {
+            self.textures.remove(&tex_key(*id));
+        }
+    }
+
+    /// Draw one egui frame. `damage` is `[x, y, w, h]` in physical pixels and
+    /// limits all work to that rectangle; the rectangle is first filled with
+    /// `clear` and then every primitive overlapping it is drawn clipped to it.
+    /// Large regions are split into horizontal bands rasterized on `threads`
+    /// scoped worker threads (rows are independent, prim order is kept).
+    pub fn render(
+        &self,
+        primitives: &[ClippedPrimitive],
+        pixels_per_point: f32,
+        clear: [u8; 3],
+        damage: Option<[i32; 4]>,
+        threads: usize,
+    ) {
+        let (dx, dy, dw, dh) = match damage {
+            Some(r) => (r[0], r[1], r[2], r[3]),
+            None => (0, 0, self.width, self.height),
+        };
+        let dx0 = dx.max(0);
+        let dy0 = dy.max(0);
+        let dx1 = (dx + dw).min(self.width);
+        let dy1 = (dy + dh).min(self.height);
+        if dx0 >= dx1 || dy0 >= dy1 {
+            return;
+        }
+        let height = dy1 - dy0;
+        let area = i64::from(dx1 - dx0) * i64::from(height);
+        let bands = threads
+            .min(((height + 39) / 40).max(1) as usize)
+            .min(8);
+        if threads <= 1 || area < 150_000 || bands <= 1 {
+            self.render_rect(primitives, pixels_per_point, clear, [dx0, dy0, dx1, dy1]);
+            return;
+        }
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut u8);
+        unsafe impl Send for SendPtr {}
+        impl SendPtr {
+            fn ptr(self) -> *mut u8 {
+                self.0
+            }
+        }
+        let pixels = SendPtr(self.pixels);
+        let width = self.width;
+        let textures = &self.textures;
+        let band_h = (height + bands as i32 - 1) / bands as i32;
+        std::thread::scope(|scope| {
+            for k in 0..bands {
+                let y0 = dy0 + k as i32 * band_h;
+                let y1 = (y0 + band_h).min(dy1);
+                if y0 >= y1 {
+                    continue;
+                }
+                let rect = [dx0, y0, dx1, y1];
+                let pixels = pixels;
+                scope.spawn(move || {
+                    let canvas = Canvas {
+                        pixels: pixels.ptr(),
+                        width,
+                    };
+                    render_rect_into(canvas, textures, primitives, pixels_per_point, clear, rect);
+                });
+            }
+        });
+    }
+
+    fn render_rect(
+        &self,
+        primitives: &[ClippedPrimitive],
+        pixels_per_point: f32,
+        clear: [u8; 3],
+        rect: [i32; 4],
+    ) {
+        let canvas = Canvas {
+            pixels: self.pixels,
+            width: self.width,
+        };
+        render_rect_into(
+            canvas,
+            &self.textures,
+            primitives,
+            pixels_per_point,
+            clear,
+            rect,
+        );
+    }
+
+}
+
+fn render_rect_into(
+    canvas: Canvas,
+    textures: &HashMap<u64, Texture>,
+    primitives: &[ClippedPrimitive],
+    pixels_per_point: f32,
+    clear: [u8; 3],
+    rect: [i32; 4],
+) {
+    let [dx0, dy0, dx1, dy1] = rect;
+    canvas.fill_rect([dx0, dy0, dx1, dy1], [clear[0], clear[1], clear[2], 255]);
+    for prim in primitives {
+        let clip = prim.clip_rect;
+        let cx0 = (clip.min.x * pixels_per_point).floor() as i32;
+        let cy0 = (clip.min.y * pixels_per_point).floor() as i32;
+        let cx1 = (clip.max.x * pixels_per_point).ceil() as i32;
+        let cy1 = (clip.max.y * pixels_per_point).ceil() as i32;
+        let r = [cx0.max(dx0), cy0.max(dy0), cx1.min(dx1), cy1.min(dy1)];
+        if r[0] >= r[2] || r[1] >= r[3] {
+            continue;
+        }
+        let Primitive::Mesh(mesh) = &prim.primitive else {
+            continue;
+        };
+        if let Some(tex) = textures.get(&tex_key(mesh.texture_id)) {
+            canvas.draw_mesh(tex, mesh, pixels_per_point, r);
+        }
+    }
+}
+
 impl Canvas {
     fn fill_rect(&self, rect: [i32; 4], rgba: [u8; 4]) {
         let [x0, y0, x1, y1] = rect;
@@ -55,9 +244,9 @@ impl Canvas {
             } else {
                 for px in row.chunks_exact_mut(4) {
                     let inv = u32::from(255 - rgba[3]);
-                    px[0] = (u32::from(rgba[2]) + (u32::from(px[0]) * inv + 127) / 255) as u8;
-                    px[1] = (u32::from(rgba[1]) + (u32::from(px[1]) * inv + 127) / 255) as u8;
-                    px[2] = (u32::from(rgba[0]) + (u32::from(px[2]) * inv + 127) / 255) as u8;
+                    px[0] = (bg + (u32::from(px[0]) * inv + 127) / 255) as u8;
+                    px[1] = (gr + (u32::from(px[1]) * inv + 127) / 255) as u8;
+                    px[2] = (rr + (u32::from(px[2]) * inv + 127) / 255) as u8;
                     px[3] = 255;
                 }
             }
@@ -146,258 +335,68 @@ impl Canvas {
             color_f(p2.color),
             color_f(p3.color),
         ];
+        let solid_col = cols[0] == cols[1] && cols[0] == cols[2] && cols[0] == cols[3];
         let uv = [
             [p0.uv.x, p0.uv.y],
             [p1.uv.x, p1.uv.y],
             [p2.uv.x, p2.uv.y],
             [p3.uv.x, p3.uv.y],
         ];
-        let solid_uv = p0.uv == p1.uv && p0.uv == p2.uv && p0.uv == p3.uv;
-        let solid_col = p0.color == p1.color && p0.color == p2.color && p0.color == p3.color;
-        let stride = self.width as usize * 4;
-
-        if solid_uv && solid_col {
-            let t = sample(tex, p0.uv.x, p0.uv.y);
-            let c = cols[0];
-            let r = (c[0] * f32::from(t[0]) * (1.0 / 255.0)).round() as u32;
-            let g = (c[1] * f32::from(t[1]) * (1.0 / 255.0)).round() as u32;
-            let b = (c[2] * f32::from(t[2]) * (1.0 / 255.0)).round() as u32;
-            let a = (c[3] * f32::from(t[3]) * (1.0 / 255.0)).round() as u32;
-            if a == 0 {
-                return true;
-            }
-            unsafe {
-                if a == 255 {
-                    let packed = (255u32 << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
-                    for y in iy0 as usize..iy1 as usize {
-                        let row = std::slice::from_raw_parts_mut(
-                            self.pixels.add(y * stride + ix0 as usize * 4),
-                            (ix1 - ix0) as usize * 4,
-                        );
-                        let words = std::slice::from_raw_parts_mut(
-                            row.as_mut_ptr() as *mut u32,
-                            row.len() / 4,
-                        );
-                        words.fill(packed);
-                    }
-                } else {
-                    let inv = 255 - a;
-                    for y in iy0 as usize..iy1 as usize {
-                        let row = std::slice::from_raw_parts_mut(
-                            self.pixels.add(y * stride + ix0 as usize * 4),
-                            (ix1 - ix0) as usize * 4,
-                        );
-                        for px in row.chunks_exact_mut(4) {
-                            px[0] =
-                                (b + (u32::from(px[0]) * inv + 127) / 255).min(255) as u8;
-                            px[1] =
-                                (g + (u32::from(px[1]) * inv + 127) / 255).min(255) as u8;
-                            px[2] =
-                                (r + (u32::from(px[2]) * inv + 127) / 255).min(255) as u8;
-                            px[3] = 255;
-                        }
-                    }
-                }
-            }
-            return true;
-        }
-
-        if solid_col {
-            self.quad_solid_color(tex, &cols[0], &uv, [x0f, y0f, x1f, y1f], [ix0, iy0, ix1, iy1]);
-            return true;
-        }
-
         for y in iy0..iy1 {
             let sy = (y as f32 + 0.5 - y0f) * inv_h;
-            // Interpolate along the left edge (p0->p3) and right edge (p1->p2).
-            let mut row_uv_l = [lerp(uv[0][0], uv[2][0], sy), lerp(uv[0][1], uv[2][1], sy)];
-            let row_uv_r = [lerp(uv[1][0], uv[3][0], sy), lerp(uv[1][1], uv[3][1], sy)];
-            let mut du = (row_uv_r[0] - row_uv_l[0]) * inv_w;
-            let mut dv = (row_uv_r[1] - row_uv_l[1]) * inv_w;
-            let mut row_c_l = [
-                lerp(cols[0][0], cols[2][0], sy),
-                lerp(cols[0][1], cols[2][1], sy),
-                lerp(cols[0][2], cols[2][2], sy),
-                lerp(cols[0][3], cols[2][3], sy),
+            let uvl = [
+                lerp(uv[0][0], uv[2][0], sy),
+                lerp(uv[0][1], uv[2][1], sy),
             ];
-            let row_c_r = [
-                lerp(cols[1][0], cols[3][0], sy),
-                lerp(cols[1][1], cols[3][1], sy),
-                lerp(cols[1][2], cols[3][2], sy),
-                lerp(cols[1][3], cols[3][3], sy),
+            let uvr = [
+                lerp(uv[1][0], uv[3][0], sy),
+                lerp(uv[1][1], uv[3][1], sy),
             ];
-            let mut dc = [
-                (row_c_r[0] - row_c_l[0]) * inv_w,
-                (row_c_r[1] - row_c_l[1]) * inv_w,
-                (row_c_r[2] - row_c_l[2]) * inv_w,
-                (row_c_r[3] - row_c_l[3]) * inv_w,
-            ];
-            // Advance from the rect's left edge to the first clipped pixel.
-            let skip = ix0 as f32 + 0.5 - x0f;
-            row_uv_l[0] += du * skip;
-            row_uv_l[1] += dv * skip;
-            for k in 0..4 {
-                row_c_l[k] += dc[k] * skip;
-            }
-            let _ = (&mut du, &mut dv, &mut dc);
-            for x in ix0..ix1 {
-                let t = sample(tex, row_uv_l[0], row_uv_l[1]);
-                let r = (row_c_l[0] * f32::from(t[0]) * (1.0 / 255.0)).round() as u32;
-                let g = (row_c_l[1] * f32::from(t[1]) * (1.0 / 255.0)).round() as u32;
-                let b = (row_c_l[2] * f32::from(t[2]) * (1.0 / 255.0)).round() as u32;
-                let a = (row_c_l[3] * f32::from(t[3]) * (1.0 / 255.0)).round() as u32;
-                unsafe {
-                    let dst = self.pixels.add(y as usize * stride + x as usize * 4);
-                    blend(dst, r, g, b, a.min(255));
-                }
-                row_uv_l[0] += du;
-                row_uv_l[1] += dv;
-                for k in 0..4 {
-                    row_c_l[k] += dc[k];
-                }
-            }
+            let duv = [(uvr[0] - uvl[0]) * inv_w, (uvr[1] - uvl[1]) * inv_w];
+            let start = ix0 as f32 + 0.5 - x0f;
+            let uv0 = [uvl[0] + duv[0] * start, uvl[1] + duv[1] * start];
+            let (c0, dc) = if solid_col {
+                (cols[0], [0.0; 4])
+            } else {
+                let cl = [
+                    lerp(cols[0][0], cols[2][0], sy),
+                    lerp(cols[0][1], cols[2][1], sy),
+                    lerp(cols[0][2], cols[2][2], sy),
+                    lerp(cols[0][3], cols[2][3], sy),
+                ];
+                let cr = [
+                    lerp(cols[1][0], cols[3][0], sy),
+                    lerp(cols[1][1], cols[3][1], sy),
+                    lerp(cols[1][2], cols[3][2], sy),
+                    lerp(cols[1][3], cols[3][3], sy),
+                ];
+                let dc = [
+                    (cr[0] - cl[0]) * inv_w,
+                    (cr[1] - cl[1]) * inv_w,
+                    (cr[2] - cl[2]) * inv_w,
+                    (cr[3] - cl[3]) * inv_w,
+                ];
+                (
+                    [
+                        cl[0] + dc[0] * start,
+                        cl[1] + dc[1] * start,
+                        cl[2] + dc[2] * start,
+                        cl[3] + dc[3] * start,
+                    ],
+                    dc,
+                )
+            };
+            self.span(
+                tex, y, ix0, ix1, uv0, duv, c0, dc, solid_col,
+            );
         }
         true
     }
 
-    /// Textured axis-aligned quad with one constant vertex colour (glyphs, lines,
-    /// most fills): integer bilinear with the v-axis terms hoisted per row.
+    /// Scanline triangle rasterizer: walks only the covered span of each row
+    /// (feather strips and rounded corners have fat bounding boxes but thin
+    /// coverage, so a bbox loop wasted most of its time outside the triangle).
     #[allow(clippy::too_many_arguments)]
-    fn quad_solid_color(
-        &self,
-        tex: &Texture,
-        col: &[f32; 4],
-        uv: &[[f32; 2]; 4],
-        bounds: [f32; 4],
-        px: [i32; 4],
-    ) {
-        let [x0f, y0f, x1f, y1f] = bounds;
-        let [ix0, iy0, ix1, iy1] = px;
-        let inv_w = 1.0 / (x1f - x0f);
-        let inv_h = 1.0 / (y1f - y0f);
-        let c = [
-            col[0].round().clamp(0.0, 255.0) as u32,
-            col[1].round().clamp(0.0, 255.0) as u32,
-            col[2].round().clamp(0.0, 255.0) as u32,
-            col[3].round().clamp(0.0, 255.0) as u32,
-        ];
-        if c[3] == 0 {
-            return;
-        }
-        let tw = tex.w as i32;
-        let th = tex.h as i32;
-        if tw == 0 || th == 0 {
-            return;
-        }
-        let stride = self.width as usize * 4;
-        for y in iy0..iy1 {
-            let sy = (y as f32 + 0.5 - y0f) * inv_h;
-            let ul = lerp(uv[0][0], uv[2][0], sy);
-            let vl = lerp(uv[0][1], uv[2][1], sy);
-            let ur = lerp(uv[1][0], uv[3][0], sy);
-            let vr = lerp(uv[1][1], uv[3][1], sy);
-            let step_u = (ur - ul) * inv_w;
-            let step_v = (vr - vl) * inv_w;
-            let start = ix0 as f32 + 0.5 - x0f;
-            let mut u = ul + step_u * start;
-            let mut v = vl + step_v * start;
-            let v_fixed = step_v == 0.0;
-
-            // Hoist the vertical bilinear terms when v is constant along the row.
-            let mut row_y = [0usize; 2];
-            let mut row_w = [0u32; 2];
-            if tex.linear && v_fixed {
-                let sy2 = v * th as f32 - 0.5;
-                let y0f2 = sy2.floor();
-                let fy = ((sy2 - y0f2) * 256.0) as u32;
-                row_y = [
-                    (y0f2 as i32).clamp(0, th - 1) as usize,
-                    ((y0f2 as i32) + 1).clamp(0, th - 1) as usize,
-                ];
-                row_w = [256 - fy, fy];
-            }
-            let base = unsafe { self.pixels.add(y as usize * stride + ix0 as usize * 4) };
-            let count = (ix1 - ix0) as usize;
-            for i in 0..count {
-                let t;
-                if !tex.linear {
-                    let x = ((u * tex.w as f32).floor() as i32).clamp(0, tw - 1) as usize;
-                    let yy = ((v * tex.h as f32).floor() as i32).clamp(0, th - 1) as usize;
-                    t = tex.px[yy * tw as usize + x].to_array();
-                } else {
-                    let sx = u * tw as f32 - 0.5;
-                    let x0fl = sx.floor();
-                    let fx = ((sx - x0fl) * 256.0) as u32;
-                    let wx0 = 256 - fx;
-                    let x0 = (x0fl as i32).clamp(0, tw - 1) as usize;
-                    let x1 = ((x0fl as i32) + 1).clamp(0, tw - 1) as usize;
-                    let (ya, yb, wa, wb) = if v_fixed {
-                        (row_y[0], row_y[1], row_w[0], row_w[1])
-                    } else {
-                        let sy2 = v * th as f32 - 0.5;
-                        let y0f2 = sy2.floor();
-                        let fy = ((sy2 - y0f2) * 256.0) as u32;
-                        let y0 = (y0f2 as i32).clamp(0, th - 1) as usize;
-                        let y1 = ((y0f2 as i32) + 1).clamp(0, th - 1) as usize;
-                        (y0, y1, 256 - fy, fy)
-                    };
-                    let w = tw as usize;
-                    if tex.alpha_mask {
-                        // Font atlas: single coverage channel (r == g == b == a).
-                        let a8 = unsafe {
-                            let px = tex.px.as_slice();
-                            let a00 = u32::from((*px.get_unchecked(ya * w + x0)).to_array()[3]);
-                            let a10 = u32::from((*px.get_unchecked(ya * w + x1)).to_array()[3]);
-                            let a01 = u32::from((*px.get_unchecked(yb * w + x0)).to_array()[3]);
-                            let a11 = u32::from((*px.get_unchecked(yb * w + x1)).to_array()[3]);
-                            let top = a00 * wx0 + a10 * fx;
-                            let bot = a01 * wx0 + a11 * fx;
-                            ((top * wa + bot * wb) + 32768) >> 16
-                        };
-                        t = [a8 as u8; 4];
-                    } else {
-                        let p00 = tex.px[ya * w + x0].to_array();
-                        let p10 = tex.px[ya * w + x1].to_array();
-                        let p01 = tex.px[yb * w + x0].to_array();
-                        let p11 = tex.px[yb * w + x1].to_array();
-                        let mut out = [0u8; 4];
-                        for k in 0..4 {
-                            let top = u32::from(p00[k]) * wx0 + u32::from(p10[k]) * fx;
-                            let bot = u32::from(p01[k]) * wx0 + u32::from(p11[k]) * fx;
-                            out[k] = (((top * wa + bot * wb) + 32768) >> 16) as u8;
-                        }
-                        t = out;
-                    }
-                }
-                if t[3] != 0 {
-                    let r = (c[0] * u32::from(t[0]) + 128) >> 8;
-                    let g = (c[1] * u32::from(t[1]) + 128) >> 8;
-                    let b = (c[2] * u32::from(t[2]) + 128) >> 8;
-                    let a = (c[3] * u32::from(t[3]) + 128) >> 8;
-                    unsafe {
-                        let d = base.add(i * 4);
-                        if a >= 255 {
-                            *d = b.min(255) as u8;
-                            *d.add(1) = g.min(255) as u8;
-                            *d.add(2) = r.min(255) as u8;
-                            *d.add(3) = 255;
-                        } else {
-                            let inv = 255 - a;
-                            *d = ((b + (u32::from(*d) * inv + 127) / 255).min(255)) as u8;
-                            *d.add(1) =
-                                (g + (u32::from(*d.add(1)) * inv + 127) / 255).min(255) as u8;
-                            *d.add(2) =
-                                (r + (u32::from(*d.add(2)) * inv + 127) / 255).min(255) as u8;
-                            *d.add(3) = 255;
-                        }
-                    }
-                }
-                u += step_u;
-                v += step_v;
-            }
-        }
-    }
-
     fn draw_triangle(
         &self,
         tex: &Texture,
@@ -407,190 +406,256 @@ impl Canvas {
         ppp: f32,
         clip: [i32; 4],
     ) {
-        let x0 = v0.pos.x * ppp;
-        let y0 = v0.pos.y * ppp;
-        let x1 = v1.pos.x * ppp;
-        let y1 = v1.pos.y * ppp;
-        let x2 = v2.pos.x * ppp;
-        let y2 = v2.pos.y * ppp;
-        let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-        if area == 0.0 || !area.is_finite() {
-            return;
-        }
-        let min_x = x0.min(x1).min(x2).floor() as i32;
-        let max_x = x0.max(x1).max(x2).ceil() as i32;
-        let min_y = y0.min(y1).min(y2).floor() as i32;
-        let max_y = y0.max(y1).max(y2).ceil() as i32;
-        let ix0 = min_x.max(clip[0]);
-        let ix1 = max_x.min(clip[2]);
-        let iy0 = min_y.max(clip[1]);
-        let iy1 = max_y.min(clip[3]);
-        if ix0 >= ix1 || iy0 >= iy1 {
-            return;
-        }
-        let inv_area = 1.0 / area;
         let c0 = color_f(v0.color);
         let c1 = color_f(v1.color);
         let c2 = color_f(v2.color);
-        let stride = self.width as usize * 4;
-        for y in iy0..iy1 {
-            let py = y as f32 + 0.5;
-            for x in ix0..ix1 {
-                let px = x as f32 + 0.5;
-                // Barycentric weights (all >= 0 inside, adjusted for winding).
-                let w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv_area;
-                let w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                    continue;
-                }
-                let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
-                let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
-                let t = sample(tex, u, v);
-                let r = ((w0 * c0[0] + w1 * c1[0] + w2 * c2[0]) * f32::from(t[0]) * (1.0 / 255.0))
-                    .round() as u32;
-                let g = ((w0 * c0[1] + w1 * c1[1] + w2 * c2[1]) * f32::from(t[1]) * (1.0 / 255.0))
-                    .round() as u32;
-                let b = ((w0 * c0[2] + w1 * c1[2] + w2 * c2[2]) * f32::from(t[2]) * (1.0 / 255.0))
-                    .round() as u32;
-                let a = ((w0 * c0[3] + w1 * c1[3] + w2 * c2[3]) * f32::from(t[3]) * (1.0 / 255.0))
-                    .round() as u32;
-                unsafe {
-                    let dst = self.pixels.add(y as usize * stride + x as usize * 4);
-                    blend(dst, r, g, b, a.min(255));
-                }
-            }
+        let solid_col = v0.color == v1.color && v0.color == v2.color;
+        let mut a = [
+            v0.pos.x * ppp,
+            v0.pos.y * ppp,
+            v0.uv.x,
+            v0.uv.y,
+            c0[0],
+            c0[1],
+            c0[2],
+            c0[3],
+        ];
+        let mut b = [
+            v1.pos.x * ppp,
+            v1.pos.y * ppp,
+            v1.uv.x,
+            v1.uv.y,
+            c1[0],
+            c1[1],
+            c1[2],
+            c1[3],
+        ];
+        let mut c = [
+            v2.pos.x * ppp,
+            v2.pos.y * ppp,
+            v2.uv.x,
+            v2.uv.y,
+            c2[0],
+            c2[1],
+            c2[2],
+            c2[3],
+        ];
+        if a[1] > b[1] {
+            std::mem::swap(&mut a, &mut b);
         }
-    }
-}
-
-
-fn tex_key(id: TextureId) -> u64 {
-    match id {
-        TextureId::Managed(id) => id,
-        TextureId::User(id) => id | (1 << 63),
-    }
-}
-
-impl SoftRenderer {
-    pub fn new(pixels: *mut u8, width: i32, height: i32) -> Self {
-        Self {
-            pixels,
-            width,
-            height,
-            textures: HashMap::new(),
+        if b[1] > c[1] {
+            std::mem::swap(&mut b, &mut c);
         }
-    }
-
-    pub fn set_target(&mut self, pixels: *mut u8, width: i32, height: i32) {
-        self.pixels = pixels;
-        self.width = width;
-        self.height = height;
-    }
-
-    /// Mirror egui_glow's texture bookkeeping: `pos.is_none()` replaces the
-    /// whole texture, `Some(pos)` patches a sub-rectangle; `free` drops them.
-    pub fn apply_textures(&mut self, delta: &TexturesDelta) {
-        for (id, deltas) in &delta.set {
-            let key = tex_key(*id);
-            let tex = self.textures.entry(key).or_insert_with(|| Texture {
-                w: 0,
-                h: 0,
-                px: Vec::new(),
-                linear: true,
-                alpha_mask: true,
-            });
-            for image_delta in deltas {
-                let egui::ImageData::Color(image) = &image_delta.image;
-                tex.linear = matches!(
-                    image_delta.options.magnification,
-                    egui::TextureFilter::Linear
-                );
-                let mask_ok = image
-                    .pixels
-                    .iter()
-                    .all(|c| {
-                        let a = c.to_array();
-                        a[0] == a[3] && a[1] == a[3] && a[2] == a[3]
-                    });
-                match image_delta.pos {
-                    None => {
-                        tex.w = image.size[0];
-                        tex.h = image.size[1];
-                        tex.px = image.pixels.clone();
-                        tex.alpha_mask = mask_ok;
-                    }
-                    Some([px, py]) => {
-                        let [w, h] = image.size;
-                        if px + w <= tex.w && py + h <= tex.h {
-                            for row in 0..h {
-                                let dst = (py + row) * tex.w + px;
-                                tex.px[dst..dst + w]
-                                    .copy_from_slice(&image.pixels[row * w..(row + 1) * w]);
-                            }
-                        }
-                        tex.alpha_mask &= mask_ok;
-                    }
-                }
-            }
+        if a[1] > b[1] {
+            std::mem::swap(&mut a, &mut b);
         }
-        for id in &delta.free {
-            self.textures.remove(&tex_key(*id));
-        }
-    }
-
-    /// Draw one egui frame. `damage` is `[x, y, w, h]` in physical pixels and
-    /// limits all work to that rectangle; the rectangle is first filled with
-    /// `clear` and then every primitive overlapping it is drawn clipped to it.
-    pub fn render(
-        &mut self,
-        primitives: &[ClippedPrimitive],
-        pixels_per_point: f32,
-        clear: [u8; 3],
-        damage: Option<[i32; 4]>,
-    ) {
-        let (dx, dy, dw, dh) = match damage {
-            Some(r) => (r[0], r[1], r[2], r[3]),
-            None => (0, 0, self.width, self.height),
-        };
-        let dx0 = dx.max(0);
-        let dy0 = dy.max(0);
-        let dx1 = (dx + dw).min(self.width);
-        let dy1 = (dy + dh).min(self.height);
-        if dx0 >= dx1 || dy0 >= dy1 {
+        if c[1] - a[1] < 1e-6 {
             return;
         }
-        let damage_rect = [dx0, dy0, dx1, dy1];
-        let canvas = Canvas {
-            pixels: self.pixels,
-            width: self.width,
+        let edge = |p: &[f32; 8], q: &[f32; 8], yc: f32| -> [f32; 8] {
+            let dy = q[1] - p[1];
+            let t = if dy.abs() < 1e-9 { 0.0 } else { (yc - p[1]) / dy };
+            let mut out = [0.0f32; 8];
+            for k in 0..8 {
+                out[k] = if k == 1 { yc } else { p[k] + (q[k] - p[k]) * t };
+            }
+            out
         };
-        canvas.fill_rect(damage_rect, [clear[0], clear[1], clear[2], 255]);
-
-        for prim in primitives {
-            let clip = prim.clip_rect;
-            let cx0 = (clip.min.x * pixels_per_point).floor() as i32;
-            let cy0 = (clip.min.y * pixels_per_point).floor() as i32;
-            let cx1 = (clip.max.x * pixels_per_point).ceil() as i32;
-            let cy1 = (clip.max.y * pixels_per_point).ceil() as i32;
-            let rect = [
-                cx0.max(dx0),
-                cy0.max(dy0),
-                cx1.min(dx1),
-                cy1.min(dy1),
-            ];
-            if rect[0] >= rect[2] || rect[1] >= rect[3] {
-                continue;
-            }
-            let Primitive::Mesh(mesh) = &prim.primitive else {
-                continue;
+        let y_start = ((a[1] - 0.5).ceil() as i32).max(clip[1]);
+        let y_end = ((c[1] - 0.5).ceil() as i32).min(clip[3]);
+        for y in y_start..y_end {
+            let yc = y as f32 + 0.5;
+            let long = edge(&a, &c, yc);
+            let short = if a[1] < b[1] && yc < b[1] {
+                edge(&a, &b, yc)
+            } else if b[1] < c[1] {
+                edge(&b, &c, yc)
+            } else {
+                edge(&a, &b, yc)
             };
-            if let Some(tex) = self.textures.get(&tex_key(mesh.texture_id)) {
-                canvas.draw_mesh(tex, mesh, pixels_per_point, rect);
+            let (l, r) = if long[0] <= short[0] {
+                (long, short)
+            } else {
+                (short, long)
+            };
+            let span_w = r[0] - l[0];
+            if span_w <= 1e-5 {
+                continue;
             }
+            let x0 = ((l[0] - 0.5).ceil() as i32).max(clip[0]);
+            let x1 = ((r[0] - 0.5).ceil() as i32).min(clip[2]);
+            if x0 >= x1 {
+                continue;
+            }
+            let inv = 1.0 / span_w;
+            let t0 = (x0 as f32 + 0.5 - l[0]) * inv;
+            let uv0 = [
+                l[2] + (r[2] - l[2]) * t0,
+                l[3] + (r[3] - l[3]) * t0,
+            ];
+            let duv = [(r[2] - l[2]) * inv, (r[3] - l[3]) * inv];
+            let (c0p, dc) = if solid_col {
+                ([l[4], l[5], l[6], l[7]], [0.0; 4])
+            } else {
+                let mut dc = [0.0f32; 4];
+                let mut c0p = [0.0f32; 4];
+                for k in 0..4 {
+                    dc[k] = (r[4 + k] - l[4 + k]) * inv;
+                    c0p[k] = l[4 + k] + dc[k] * t0;
+                }
+                (c0p, dc)
+            };
+            self.span(tex, y, x0, x1, uv0, duv, c0p, dc, solid_col);
         }
     }
 
+    /// Rasterize one horizontal span: texture sample (integer bilinear, or a
+    /// single channel for alpha-mask textures like the font atlas), optional
+    /// per-pixel colour interpolation, premultiplied "over" into BGRA.
+    #[allow(clippy::too_many_arguments)]
+    fn span(
+        &self,
+        tex: &Texture,
+        y: i32,
+        x0: i32,
+        x1: i32,
+        uv0: [f32; 2],
+        duv: [f32; 2],
+        c0: [f32; 4],
+        dc: [f32; 4],
+        solid_col: bool,
+    ) {
+        let count = (x1 - x0) as usize;
+        if count == 0 {
+            return;
+        }
+        let tw = tex.w as i32;
+        let th = tex.h as i32;
+        if tw == 0 || th == 0 {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        let base = unsafe { self.pixels.add(y as usize * stride + x0 as usize * 4) };
+        let mut u = uv0[0];
+        let mut v = uv0[1];
+        let (su, sv) = (duv[0], duv[1]);
+        let c_solid = [
+            c0[0].round().clamp(0.0, 255.0) as u32,
+            c0[1].round().clamp(0.0, 255.0) as u32,
+            c0[2].round().clamp(0.0, 255.0) as u32,
+            c0[3].round().clamp(0.0, 255.0) as u32,
+        ];
+        if solid_col && c_solid[3] == 0 {
+            return;
+        }
+        let mut col = c0;
+        let v_fixed = sv == 0.0;
+        let mut row_y = [0usize; 2];
+        let mut row_w = [0u32; 2];
+        if tex.linear && v_fixed {
+            let sy2 = v * th as f32 - 0.5;
+            let y0f2 = sy2.floor();
+            let fy = ((sy2 - y0f2) * 256.0) as u32;
+            row_y = [
+                (y0f2 as i32).clamp(0, th - 1) as usize,
+                ((y0f2 as i32) + 1).clamp(0, th - 1) as usize,
+            ];
+            row_w = [256 - fy, fy];
+        }
+        let twu = tw as usize;
+        let px = tex.px.as_slice();
+        for i in 0..count {
+            let t: [u8; 4];
+            if !tex.linear {
+                let xi = ((u * tex.w as f32).floor() as i32).clamp(0, tw - 1) as usize;
+                let yi = ((v * tex.h as f32).floor() as i32).clamp(0, th - 1) as usize;
+                t = unsafe { (*px.get_unchecked(yi * twu + xi)).to_array() };
+            } else {
+                let sx = u * tw as f32 - 0.5;
+                let x0fl = sx.floor();
+                let fx = ((sx - x0fl) * 256.0) as u32;
+                let wx0 = 256 - fx;
+                let xi0 = (x0fl as i32).clamp(0, tw - 1) as usize;
+                let xi1 = ((x0fl as i32) + 1).clamp(0, tw - 1) as usize;
+                let (ya, yb, wa, wb) = if v_fixed {
+                    (row_y[0], row_y[1], row_w[0], row_w[1])
+                } else {
+                    let sy2 = v * th as f32 - 0.5;
+                    let y0f2 = sy2.floor();
+                    let fy = ((sy2 - y0f2) * 256.0) as u32;
+                    (
+                        (y0f2 as i32).clamp(0, th - 1) as usize,
+                        ((y0f2 as i32) + 1).clamp(0, th - 1) as usize,
+                        256 - fy,
+                        fy,
+                    )
+                };
+                if tex.alpha_mask {
+                    let a8 = unsafe {
+                        let a00 = u32::from(px.get_unchecked(ya * twu + xi0).to_array()[3]);
+                        let a10 = u32::from(px.get_unchecked(ya * twu + xi1).to_array()[3]);
+                        let a01 = u32::from(px.get_unchecked(yb * twu + xi0).to_array()[3]);
+                        let a11 = u32::from(px.get_unchecked(yb * twu + xi1).to_array()[3]);
+                        let top = a00 * wx0 + a10 * fx;
+                        let bot = a01 * wx0 + a11 * fx;
+                        ((top * wa + bot * wb) + 32768) >> 16
+                    };
+                    t = [a8 as u8; 4];
+                } else {
+                    let p00 = unsafe { (*px.get_unchecked(ya * twu + xi0)).to_array() };
+                    let p10 = unsafe { (*px.get_unchecked(ya * twu + xi1)).to_array() };
+                    let p01 = unsafe { (*px.get_unchecked(yb * twu + xi0)).to_array() };
+                    let p11 = unsafe { (*px.get_unchecked(yb * twu + xi1)).to_array() };
+                    let mut out = [0u8; 4];
+                    for k in 0..4 {
+                        let top = u32::from(p00[k]) * wx0 + u32::from(p10[k]) * fx;
+                        let bot = u32::from(p01[k]) * wx0 + u32::from(p11[k]) * fx;
+                        out[k] = (((top * wa + bot * wb) + 32768) >> 16) as u8;
+                    }
+                    t = out;
+                }
+            }
+            if t[3] != 0 {
+                let (cr, cg, cb, ca) = if solid_col {
+                    (c_solid[0], c_solid[1], c_solid[2], c_solid[3])
+                } else {
+                    (
+                        col[0].round().clamp(0.0, 255.0) as u32,
+                        col[1].round().clamp(0.0, 255.0) as u32,
+                        col[2].round().clamp(0.0, 255.0) as u32,
+                        col[3].round().clamp(0.0, 255.0) as u32,
+                    )
+                };
+                let r = (cr * u32::from(t[0]) + 127) / 255;
+                let g = (cg * u32::from(t[1]) + 127) / 255;
+                let b = (cb * u32::from(t[2]) + 127) / 255;
+                let a = (ca * u32::from(t[3]) + 127) / 255;
+                unsafe {
+                    let d = base.add(i * 4);
+                    if a >= 255 {
+                        *d = b.min(255) as u8;
+                        *d.add(1) = g.min(255) as u8;
+                        *d.add(2) = r.min(255) as u8;
+                        *d.add(3) = 255;
+                    } else {
+                        let inv = 255 - a;
+                        *d = (b + (u32::from(*d) * inv + 127) / 255).min(255) as u8;
+                        *d.add(1) = (g + (u32::from(*d.add(1)) * inv + 127) / 255).min(255) as u8;
+                        *d.add(2) = (r + (u32::from(*d.add(2)) * inv + 127) / 255).min(255) as u8;
+                        *d.add(3) = 255;
+                    }
+                }
+            }
+            u += su;
+            v += sv;
+            if !solid_col {
+                col[0] += dc[0];
+                col[1] += dc[1];
+                col[2] += dc[2];
+                col[3] += dc[3];
+            }
+        }
+    }
 }
 
 #[inline]
@@ -607,64 +672,6 @@ fn color_f(c: Color32) -> [f32; 4] {
         f32::from(a[2]),
         f32::from(a[3]),
     ]
-}
-
-/// Premultiplied "source over" into a BGRA byte pixel (alpha forced to 255).
-#[inline]
-fn blend(dst: *mut u8, r: u32, g: u32, b: u32, a: u32) {
-    if a == 0 {
-        return;
-    }
-    unsafe {
-        if a >= 255 {
-            *dst = b.min(255) as u8;
-            *dst.add(1) = g.min(255) as u8;
-            *dst.add(2) = r.min(255) as u8;
-            *dst.add(3) = 255;
-            return;
-        }
-        let inv = 255 - a;
-        *dst = (b + (u32::from(*dst) * inv + 127) / 255).min(255) as u8;
-        *dst.add(1) = (g + (u32::from(*dst.add(1)) * inv + 127) / 255).min(255) as u8;
-        *dst.add(2) = (r + (u32::from(*dst.add(2)) * inv + 127) / 255).min(255) as u8;
-        *dst.add(3) = 255;
-    }
-}
-
-/// Bilinear (or nearest) sample; texture pixels are premultiplied sRGBA.
-#[inline]
-fn sample(tex: &Texture, u: f32, v: f32) -> [u8; 4] {
-    if tex.w == 0 || tex.h == 0 {
-        return [255, 255, 255, 255];
-    }
-    let w = tex.w as i32;
-    let h = tex.h as i32;
-    if !tex.linear {
-        let x = ((u * tex.w as f32).floor() as i32).clamp(0, w - 1);
-        let y = ((v * tex.h as f32).floor() as i32).clamp(0, h - 1);
-        return tex.px[(y * w + x) as usize].to_array();
-    }
-    let sx = u * tex.w as f32 - 0.5;
-    let sy = v * tex.h as f32 - 0.5;
-    let x0f = sx.floor();
-    let y0f = sy.floor();
-    let fx = sx - x0f;
-    let fy = sy - y0f;
-    let x0 = (x0f as i32).clamp(0, w - 1);
-    let x1 = ((x0f as i32) + 1).clamp(0, w - 1);
-    let y0 = (y0f as i32).clamp(0, h - 1);
-    let y1 = ((y0f as i32) + 1).clamp(0, h - 1);
-    let p00 = tex.px[(y0 * w + x0) as usize].to_array();
-    let p10 = tex.px[(y0 * w + x1) as usize].to_array();
-    let p01 = tex.px[(y1 * w + x0) as usize].to_array();
-    let p11 = tex.px[(y1 * w + x1) as usize].to_array();
-    let mut out = [0u8; 4];
-    for k in 0..4 {
-        let top = f32::from(p00[k]) + (f32::from(p10[k]) - f32::from(p00[k])) * fx;
-        let bot = f32::from(p01[k]) + (f32::from(p11[k]) - f32::from(p01[k])) * fx;
-        out[k] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -703,7 +710,7 @@ mod tests {
             clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(16.0, 8.0)),
             primitive: Primitive::Mesh(mesh),
         };
-        r.render(&[prim], 1.0, [255, 255, 255], None);
+        r.render(&[prim], 1.0, [255, 255, 255], None, 1);
         let px = |x: usize, y: usize| -> [u8; 4] {
             let o = (y * 16 + x) * 4;
             [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
@@ -729,7 +736,7 @@ mod tests {
             clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(16.0, 8.0)),
             primitive: Primitive::Mesh(mesh),
         };
-        r.render(&[prim], 1.0, [255, 255, 255], Some([4, 2, 4, 2]));
+        r.render(&[prim], 1.0, [255, 255, 255], Some([4, 2, 4, 2]), 1);
         let px = |x: usize, y: usize| -> [u8; 4] {
             let o = (y * 16 + x) * 4;
             [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
@@ -772,7 +779,7 @@ mod tests {
             r.apply_textures(&out.textures_delta);
             let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
             let t = std::time::Instant::now();
-            r.render(&prims, 1.0, [255, 255, 255], None);
+            r.render(&prims, 1.0, [255, 255, 255], None, 1);
             t.elapsed().as_secs_f64() * 1000.0
         };
         for _ in 0..5 {
@@ -784,7 +791,7 @@ mod tests {
         }
         let t = std::time::Instant::now();
         for _ in 0..30 {
-            r.render(&[], 1.0, [255, 255, 255], None);
+            r.render(&[], 1.0, [255, 255, 255], None, 1);
         }
         println!("fill-only avg {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 30.0);
         // shape stats of one frame
@@ -855,7 +862,7 @@ mod tests {
             clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(8.0, 8.0)),
             primitive: Primitive::Mesh(mesh),
         };
-        r.render(&[prim], 1.0, [0, 0, 0], None);
+        r.render(&[prim], 1.0, [0, 0, 0], None, 1);
         let px = |x: usize, y: usize| -> [u8; 4] {
             let o = (y * 8 + x) * 4;
             [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]

@@ -179,6 +179,7 @@ struct Active {
     stat_part_n: u32,
     stat_part_ms: f64,
     stat_part_area: f64,
+    raster_threads: usize,
 }
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -330,6 +331,10 @@ impl Shell {
             stat_part_n: 0,
             stat_part_ms: 0.0,
             stat_part_area: 0.0,
+            raster_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(2, 8),
         })
     }
 }
@@ -455,8 +460,13 @@ impl Active {
                     (clear[1].clamp(0.0, 1.0) * 255.0).round() as u8,
                     (clear[2].clamp(0.0, 1.0) * 255.0).round() as u8,
                 ];
-                self.renderer
-                    .render(&primitives, pixels_per_point, clear8, damage);
+                self.renderer.render(
+                    &primitives,
+                    pixels_per_point,
+                    clear8,
+                    damage,
+                    self.raster_threads,
+                );
             }
             {
                 profiling::scope!("bitblt");

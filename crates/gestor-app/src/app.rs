@@ -1909,15 +1909,24 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
     let table_w = GRID_ROWNUM_W + grid.col_offsets.last().copied().unwrap_or(0.0);
     let total_w = table_w.max(ui.available_width());
     let empty_note_h = if row_count == 0 { 48.0 } else { 0.0 };
+    let grid_rect = ui.available_rect_before_wrap();
+    // Pad the content bottom so the maximum scroll offset is a whole number of
+    // rows: vertical scrolling moves by whole rows only and never leaves a row
+    // half-clipped under the header.
+    let rows_view_h = (grid_rect.height() - GRID_HEADER_H).max(0.0);
+    let row_pad = if rows_view_h > 0.0 {
+        rows_view_h % GRID_ROW_H
+    } else {
+        0.0
+    };
     // shortcut: egui scroll offset is f32; ~1M rows (24M px) still scrolls row-accurately, switch to an own virtual scrollbar beyond that
-    let total_h = GRID_HEADER_H + row_count as f32 * GRID_ROW_H + empty_note_h;
+    let total_h = GRID_HEADER_H + row_count as f32 * GRID_ROW_H + empty_note_h + row_pad;
     let interact_id = ui.scope_id().with(("grid-interact", id));
     let mut selection_changed = false;
 
     // Wheel scrolling is applied here instead of by ScrollArea: egui's WheelState
     // smooths every discrete wheel notch over ~0.1 s, which feels laggy on a data
     // grid. Move the offset in the same frame and keep ScrollArea's wheel off.
-    let grid_rect = ui.available_rect_before_wrap();
     let content_size = Vec2::new(total_w, total_h.max(GRID_HEADER_H + 24.0));
     let max_offset = Vec2::new(
         (content_size.x - grid_rect.width()).max(0.0),
@@ -1938,6 +1947,11 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
         // not consume it, so drop it to keep other scroll areas from picking it up.
         ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
     }
+    // Vertical scroll snaps to whole rows regardless of how it moved (wheel,
+    // scrollbar drag, clamped offset): the grid is a fixed table of row slots
+    // and scrolling only swaps which data rows fill them.
+    scroll.x = scroll.x.clamp(0.0, max_offset.x);
+    scroll.y = ((scroll.y / GRID_ROW_H).round() * GRID_ROW_H).clamp(0.0, max_offset.y);
 
     let out = ScrollArea::both()
         .auto_shrink([false, false])
@@ -2818,8 +2832,11 @@ mod pinned_gutter_tests {
             modifiers: egui::Modifiers::NONE,
         };
         let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer)]);
-        // Content is 27 + 80 * 24 = 1947 pt tall on a 400 pt viewport.
-        let max_y = GRID_HEADER_H + 80.0 * GRID_ROW_H - 400.0;
+        // Content is 27 + 80 * 24 pt plus bottom padding that keeps the maximum
+        // scroll offset a whole multiple of the row height.
+        let row_pad = (400.0 - GRID_HEADER_H) % GRID_ROW_H;
+        let max_y = GRID_HEADER_H + 80.0 * GRID_ROW_H + row_pad - 400.0;
+        assert_eq!(max_y % GRID_ROW_H, 0.0);
         // Scrolling up at the top stays at 0, now and on the following frames.
         let _ = run_frame(
             &ctx,
@@ -3181,6 +3198,171 @@ mod full_frame_bench {
             let avg = times.iter().sum::<f64>() / times.len() as f64;
             let max = times.iter().cloned().fold(0.0, f64::max);
             println!("sidebar tables={table_count}: avg {avg:.2} ms max {max:.2} ms");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn soft_real_bench() {
+        use crate::soft::SoftRenderer;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = make_app(ctx.clone(), make_tab(200, 8));
+        let (w, h) = (1920usize, 1057usize);
+        let screen = Vec2::new(w as f32, h as f32);
+        let mut buf = vec![0u8; w * h * 4];
+        let mut r = SoftRenderer::new(buf.as_mut_ptr(), w as i32, h as i32);
+        for frame in 0..6 {
+            let mut events: Vec<egui::Event> = Vec::new();
+            if frame >= 2 {
+                events.push(egui::Event::PointerMoved(Pos2::new(420.0, 260.0)));
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                app.toolbar(ui);
+                app.status_bar(ui);
+                app.sidebar(ui);
+                app.editor(ui);
+            });
+            r.apply_textures(&out.textures_delta);
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            if frame == 5 {
+                let mut meshes = 0usize;
+                let mut rect_q = 0usize;
+                let mut gen_q = 0usize;
+                let mut tris = 0usize;
+                let mut rect_area = 0.0f64;
+                let mut gen_area = 0.0f64;
+                let mut rect_px_area = 0.0f64;
+                for p in &prims {
+                    if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                        meshes += 1;
+                        let v = &m.vertices;
+                        let idx = &m.indices;
+                        let mut i = 0usize;
+                        while i + 6 <= idx.len() {
+                            let (a, b, c) = (idx[i] as usize, idx[i + 1] as usize, idx[i + 2] as usize);
+                            if idx[i + 3] as usize == c && idx[i + 4] as usize == b {
+                                let d = idx[i + 5] as usize;
+                                let (p0, p1) = (&v[a], &v[b]);
+                                let (p2, p3) = (&v[c], &v[d]);
+                                if p0.pos.x == p2.pos.x
+                                    && p1.pos.x == p3.pos.x
+                                    && p0.pos.y == p1.pos.y
+                                    && p2.pos.y == p3.pos.y
+                                    && p1.pos.x > p0.pos.x
+                                    && p2.pos.y > p0.pos.y
+                                {
+                                    rect_q += 1;
+                                    let area = f64::from((p1.pos.x - p0.pos.x) * (p2.pos.y - p0.pos.y));
+                                    rect_area += area;
+                                    rect_px_area += area.max(0.0);
+                                } else {
+                                    gen_q += 1;
+                                    gen_area += f64::from((p1.pos.x - p0.pos.x) * (p2.pos.y - p0.pos.y)).abs();
+                                }
+                                i += 6;
+                            } else {
+                                tris += 1;
+                                i += 3;
+                            }
+                        }
+                        while i + 3 <= idx.len() {
+                            tris += 1;
+                            i += 3;
+                        }
+                    }
+                }
+                println!(
+                    "prims={} meshes={} rect_quads={} (area {:.0} px) gen_quads={} (area {:.0}) tris={}",
+                    prims.len(), meshes, rect_q, rect_area, gen_q, gen_area, tris
+                );
+                let mut detail: Vec<(usize, usize, f32, [f32; 4])> = Vec::new();
+                for p in &prims {
+                    if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                        let mut tr = 0usize;
+                        let mut qd = 0usize;
+                        let idx = &m.indices;
+                        let mut i = 0;
+                        while i + 6 <= idx.len() {
+                            let (b, c) = (idx[i + 1] as usize, idx[i + 2] as usize);
+                            if idx[i + 3] as usize == c && idx[i + 4] as usize == b {
+                                qd += 1;
+                                i += 6;
+                            } else {
+                                tr += 1;
+                                i += 3;
+                            }
+                        }
+                        tr += (idx.len() - i) / 3;
+                        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                        for v in &m.vertices {
+                            x0 = x0.min(v.pos.x); y0 = y0.min(v.pos.y);
+                            x1 = x1.max(v.pos.x); y1 = y1.max(v.pos.y);
+                        }
+                        detail.push((tr, qd, m.vertices.len() as f32, [x0, y0, x1, y1]));
+                    }
+                }
+                detail.sort_by(|a, b| b.0.cmp(&a.0));
+                for d in detail.iter().take(10) {
+                    println!(
+                        "  prim tris={} quads={} verts={} bbox=({:.0},{:.0})-({:.0},{:.0})",
+                        d.0, d.1, d.2, d.3[0], d.3[1], d.3[2], d.3[3]
+                    );
+                }
+                for pr in &prims {
+                    let trig = if let egui::epaint::Primitive::Mesh(m) = &pr.primitive {
+                        let mut tr = 0;
+                        let mut qd = 0;
+                        let idx = &m.indices;
+                        let mut i = 0;
+                        while i + 6 <= idx.len() {
+                            let (bb, cc) = (idx[i + 1] as usize, idx[i + 2] as usize);
+                            if idx[i + 3] as usize == cc && idx[i + 4] as usize == bb {
+                                qd += 1;
+                                i += 6;
+                            } else {
+                                tr += 1;
+                                i += 3;
+                            }
+                        }
+                        tr += (idx.len() - i) / 3;
+                        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                        for v in &m.vertices {
+                            x0 = x0.min(v.pos.x); y0 = y0.min(v.pos.y);
+                            x1 = x1.max(v.pos.x); y1 = y1.max(v.pos.y);
+                        }
+                        (tr, qd, [x0, y0, x1, y1])
+                    } else {
+                        (0, 0, [0.0; 4])
+                    };
+                    let t = Instant::now();
+                    for _ in 0..3 {
+                        r.render(&[pr.clone()], out.pixels_per_point, [255, 255, 255], None, 1);
+                    }
+                    let ms = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
+                    println!(
+                        "  prim cost={ms:.2}ms tris={} quads={} bbox=({:.0},{:.0})-({:.0},{:.0})",
+                        trig.0, trig.1, trig.2[0], trig.2[1], trig.2[2], trig.2[3]
+                    );
+                }
+            }
+            let t = Instant::now();
+            r.render(&prims, out.pixels_per_point, [255, 255, 255], None, 8);
+            println!("frame {frame}: raster full {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+            if frame == 5 {
+                for th in [1usize, 2, 4, 8] {
+                    let t = Instant::now();
+                    for _ in 0..5 {
+                        r.render(&prims, out.pixels_per_point, [255, 255, 255], None, th);
+                    }
+                    println!("  threads={th}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 5.0);
+                }
+            }
         }
     }
 
