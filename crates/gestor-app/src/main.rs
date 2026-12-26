@@ -4,6 +4,7 @@ mod app;
 mod db;
 mod perf;
 mod runtime;
+mod soft;
 mod secrets;
 mod store;
 mod theme;
