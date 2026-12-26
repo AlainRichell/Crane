@@ -16,6 +16,19 @@ use tracing::{Event, Metadata, Subscriber};
 
 type ScopeMap = HashMap<String, (f64, u32)>;
 
+/// Extra text the runtime sets once per second (present breakdown); appended
+/// to the next `t=` line of perf.log.
+pub fn set_extra(text: String) {
+    if let Ok(mut slot) = extra_slot().lock() {
+        *slot = text;
+    }
+}
+
+fn extra_slot() -> &'static Mutex<String> {
+    static EXTRA: OnceLock<Mutex<String>> = OnceLock::new();
+    EXTRA.get_or_init(|| Mutex::new(String::new()))
+}
+
 fn scope_stats() -> &'static Mutex<ScopeMap> {
     static STATS: OnceLock<Mutex<ScopeMap>> = OnceLock::new();
     STATS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -223,6 +236,13 @@ impl PerfLog {
             let scopes = drain_scopes_per_frame(n);
             if !scopes.is_empty() {
                 let _ = writeln!(file, "  scopes(ms/frame): {scopes}");
+            }
+            let extra = extra_slot()
+                .lock()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default();
+            if !extra.is_empty() {
+                let _ = writeln!(file, "  {extra}");
             }
             let _ = file.flush();
             self.window_start = now;

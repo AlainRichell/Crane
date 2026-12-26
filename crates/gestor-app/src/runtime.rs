@@ -108,6 +108,12 @@ struct Active {
     skipped_frames: u64,
     /// Next present must cover the whole window (resize, un-occlusion, ...).
     force_full: bool,
+    stats_start: Instant,
+    stat_full_n: u32,
+    stat_full_ms: f64,
+    stat_part_n: u32,
+    stat_part_ms: f64,
+    stat_part_area: f64,
 }
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
@@ -257,11 +263,11 @@ impl GdiPresenter {
         }
     }
 
-    /// Read the rectangle back from the FBO and blit it onto the window.
-    fn present(&mut self, gl: &glow::Context, rect: [i32; 4]) -> Result<(), String> {
+    /// Read the rectangle back from the FBO into `scratch` (RGBA, bottom-up).
+    fn read_back(&mut self, gl: &glow::Context, rect: [i32; 4]) {
         let [x, y, w, h] = rect;
         if w <= 0 || h <= 0 {
-            return Ok(());
+            return;
         }
         let fb_h = self.fb_size[1] as i32;
         let y_gl = fb_h - (y + h);
@@ -279,7 +285,15 @@ impl GdiPresenter {
                 glow::PixelPackData::Slice(Some(&mut self.scratch)),
             );
         }
-        // GL rows are bottom-up RGBA; the DIB is top-down BGRA.
+    }
+
+    /// Copy the read-back rect into the DIB: rows flipped to top-down, RGBA to
+    /// BGRA.
+    fn copy_to_dib(&mut self, rect: [i32; 4]) {
+        let [x, y, w, h] = rect;
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let dib_w = self.fb_size[0] as usize;
         let row_bytes = w as usize * 4;
         for row in 0..h as usize {
@@ -296,12 +310,18 @@ impl GdiPresenter {
                 }
             }
         }
+    }
+
+    fn blit_to_window(&self, rect: [i32; 4]) {
+        let [x, y, w, h] = rect;
+        if w <= 0 || h <= 0 {
+            return;
+        }
         unsafe {
             let hdc = GetDC(self.hwnd as *mut _);
             BitBlt(hdc, x, y, w, h, self.mem_dc as *mut _, x, y, SRCCOPY);
             ReleaseDC(self.hwnd as *mut _, hdc);
         }
-        Ok(())
     }
 }
 
@@ -596,6 +616,12 @@ impl Shell {
             partial_presents: 0,
             skipped_frames: 0,
             force_full: true,
+            stats_start: Instant::now(),
+            stat_full_n: 0,
+            stat_full_ms: 0.0,
+            stat_part_n: 0,
+            stat_part_ms: 0.0,
+            stat_part_area: 0.0,
         })
     }
 }
@@ -720,13 +746,32 @@ impl Active {
             match &mut self.presenter {
                 Presenter::Gdi { gdi, .. } => {
                     let rect = damage.unwrap_or(full);
-                    if damage.is_some() {
-                        self.partial_presents += 1;
-                    } else {
-                        self.full_presents += 1;
+                    let started = Instant::now();
+                    {
+                        profiling::scope!("readback");
+                        gdi.read_back(&gl_ctx, rect);
                     }
-                    if let Err(err) = gdi.present(&gl_ctx, rect) {
-                        perf::diag(&format!("gdi present failed: {err}"));
+                    {
+                        profiling::scope!("dib_copy");
+                        gdi.copy_to_dib(rect);
+                    }
+                    {
+                        profiling::scope!("bitblt");
+                        gdi.blit_to_window(rect);
+                    }
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    match damage {
+                        Some([_, _, w, h]) => {
+                            self.partial_presents += 1;
+                            self.stat_part_n += 1;
+                            self.stat_part_ms += ms;
+                            self.stat_part_area += f64::from(w) * f64::from(h);
+                        }
+                        None => {
+                            self.full_presents += 1;
+                            self.stat_full_n += 1;
+                            self.stat_full_ms += ms;
+                        }
                     }
                 }
                 Presenter::Swap { surface, context } => {
@@ -751,6 +796,25 @@ impl Active {
             self.skipped_frames += 1;
         }
         self.last_sigs = sigs;
+
+        if self.stats_start.elapsed() >= Duration::from_secs(1) {
+            let part_avg_area = if self.stat_part_n > 0 {
+                self.stat_part_area / f64::from(self.stat_part_n)
+            } else {
+                0.0
+            };
+            perf::set_extra(format!(
+                "presents: full={}/{:.1}ms partial={}/{:.1}ms partial_area_avg={:.0}px",
+                self.stat_full_n, self.stat_full_ms, self.stat_part_n, self.stat_part_ms,
+                part_avg_area
+            ));
+            self.stats_start = Instant::now();
+            self.stat_full_n = 0;
+            self.stat_full_ms = 0.0;
+            self.stat_part_n = 0;
+            self.stat_part_ms = 0.0;
+            self.stat_part_area = 0.0;
+        }
 
         let mut delay = viewport_output
             .get(&egui::ViewportId::ROOT)
