@@ -434,9 +434,10 @@ impl Active {
                             ((y1 * pixels_per_point).ceil() as i32 + 2).min(screen_px[1] as i32);
                         let w = right - x;
                         let h = bottom - y;
-                        let area = f64::from(w.max(0)) * f64::from(h.max(0));
-                        let window_area = f64::from(screen_px[0]) * f64::from(screen_px[1]);
-                        if w > 0 && h > 0 && area < 0.6 * window_area {
+                        // Any damage gets the partial path: band raster and the
+                        // blit are both proportional to the rect, so a big
+                        // damage (grid scroll) still beats repainting the window.
+                        if w > 0 && h > 0 {
                             damage = Some([x, y, w, h]);
                         }
                     }

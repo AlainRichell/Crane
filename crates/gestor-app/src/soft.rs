@@ -6,6 +6,7 @@
 
 use eframe::egui::{self, epaint::Primitive, ClippedPrimitive, Color32, TextureId, TexturesDelta};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 pub struct SoftRenderer {
     /// DIB bits owned by the GDI surface; must stay valid until `set_target`.
@@ -13,9 +14,21 @@ pub struct SoftRenderer {
     width: i32,
     height: i32,
     textures: HashMap<u64, Texture>,
+    /// Rasterized quad bitmaps keyed by content (glyphs repeat across rows,
+    /// cells and frames; blending a ready patch beats re-sampling the atlas).
+    patches: Mutex<HashMap<u64, Arc<Patch>>>,
+    /// Test hook: bypass the patch cache to compare against the direct path.
+    pub no_patches: bool,
+}
+
+struct Patch {
+    w: i32,
+    /// Premultiplied `b | g<<8 | r<<16 | a<<24` pixels.
+    px: Vec<u32>,
 }
 
 struct Texture {
+    key: u64,
     w: usize,
     h: usize,
     px: Vec<Color32>,
@@ -27,9 +40,11 @@ struct Texture {
 
 /// Destination for rasterization: the DIB bits (top-down BGRA).
 #[derive(Clone, Copy)]
-struct Canvas {
+struct Canvas<'a> {
     pixels: *mut u8,
     width: i32,
+    patches: &'a Mutex<HashMap<u64, Arc<Patch>>>,
+    no_patches: bool,
 }
 
 
@@ -47,6 +62,8 @@ impl SoftRenderer {
             width,
             height,
             textures: HashMap::new(),
+            patches: Mutex::new(HashMap::new()),
+            no_patches: false,
         }
     }
 
@@ -62,6 +79,7 @@ impl SoftRenderer {
         for (id, deltas) in &delta.set {
             let key = tex_key(*id);
             let tex = self.textures.entry(key).or_insert_with(|| Texture {
+                key,
                 w: 0,
                 h: 0,
                 px: Vec::new(),
@@ -148,6 +166,8 @@ impl SoftRenderer {
         let pixels = SendPtr(self.pixels);
         let width = self.width;
         let textures = &self.textures;
+        let patches = &self.patches;
+        let no_patches = self.no_patches;
         let band_h = (height + bands as i32 - 1) / bands as i32;
         std::thread::scope(|scope| {
             for k in 0..bands {
@@ -162,6 +182,8 @@ impl SoftRenderer {
                     let canvas = Canvas {
                         pixels: pixels.ptr(),
                         width,
+                        patches,
+                        no_patches,
                     };
                     render_rect_into(canvas, textures, primitives, pixels_per_point, clear, rect);
                 });
@@ -179,6 +201,8 @@ impl SoftRenderer {
         let canvas = Canvas {
             pixels: self.pixels,
             width: self.width,
+            patches: &self.patches,
+            no_patches: self.no_patches,
         };
         render_rect_into(
             canvas,
@@ -193,7 +217,7 @@ impl SoftRenderer {
 }
 
 fn render_rect_into(
-    canvas: Canvas,
+    canvas: Canvas<'_>,
     textures: &HashMap<u64, Texture>,
     primitives: &[ClippedPrimitive],
     pixels_per_point: f32,
@@ -221,7 +245,7 @@ fn render_rect_into(
     }
 }
 
-impl Canvas {
+impl Canvas<'_> {
     fn fill_rect(&self, rect: [i32; 4], rgba: [u8; 4]) {
         let [x0, y0, x1, y1] = rect;
         let stride = self.width as usize * 4;
@@ -342,6 +366,66 @@ impl Canvas {
             [p2.uv.x, p2.uv.y],
             [p3.uv.x, p3.uv.y],
         ];
+        // Constant UV + solid colour = one sampled texel for the whole rect
+        // (egui panel backgrounds, buttons, selection rows): plain fill beats
+        // walking a span with texture math per pixel.
+        if solid_col && p0.uv == p1.uv && p0.uv == p2.uv && p0.uv == p3.uv && tex.w > 0 && tex.h > 0
+        {
+            let t = sample_texel(tex, p0.uv.x, p0.uv.y);
+            let c = [
+                ((cols[0][0].round().clamp(0.0, 255.0) as u32 * u32::from(t[0]) + 127) / 255).min(255),
+                ((cols[0][1].round().clamp(0.0, 255.0) as u32 * u32::from(t[1]) + 127) / 255).min(255),
+                ((cols[0][2].round().clamp(0.0, 255.0) as u32 * u32::from(t[2]) + 127) / 255).min(255),
+                ((cols[0][3].round().clamp(0.0, 255.0) as u32 * u32::from(t[3]) + 127) / 255).min(255),
+            ];
+            if c[3] != 0 {
+                self.fill_rect(
+                    [ix0, iy0, ix1, iy1],
+                    [c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8],
+                );
+            }
+            return true;
+        }
+        if solid_col && tex.linear && tex.alpha_mask && !self.no_patches {
+            let qx0 = x0f.floor() as i32;
+            let qy0 = y0f.floor() as i32;
+            let qw = x1f.ceil() as i32 - qx0;
+            let qh = y1f.ceil() as i32 - qy0;
+            if qw >= 1 && qh >= 1 && qw <= 128 && qh <= 128 {
+                let key = patch_key(
+                    tex.key,
+                    cols[0],
+                    qw,
+                    qh,
+                    [x0f - qx0 as f32, y0f - qy0 as f32],
+                    uv,
+                );
+                let cached = self.patches.lock().unwrap().get(&key).cloned();
+                let patch = match cached {
+                    Some(p) => p,
+                    None => {
+                        let p = Arc::new(build_patch(
+                            tex,
+                            cols[0],
+                            [x0f, y0f, x1f, y1f],
+                            uv,
+                            qx0,
+                            qy0,
+                            qw,
+                            qh,
+                        ));
+                        let mut map = self.patches.lock().unwrap();
+                        if map.len() >= 4096 {
+                            map.clear();
+                        }
+                        map.insert(key, p.clone());
+                        p
+                    }
+                };
+                self.blit_patch(&patch, ix0 - qx0, iy0 - qy0, ix0, iy0, ix1 - ix0, iy1 - iy0);
+                return true;
+            }
+        }
         for y in iy0..iy1 {
             let sy = (y as f32 + 0.5 - y0f) * inv_h;
             let uvl = [
@@ -656,6 +740,202 @@ impl Canvas {
             }
         }
     }
+
+    /// Blend a premultiplied patch (`sx, sy` offset inside it) into the DIB at
+    /// `dx, dy`, `w x h` pixels, with the same rounding as `span`.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_patch(
+        &self,
+        patch: &Patch,
+        sx: i32,
+        sy: i32,
+        dx: i32,
+        dy: i32,
+        w: i32,
+        h: i32,
+    ) {
+        let stride = self.width as usize * 4;
+        for row in 0..h {
+            let sbase = ((sy + row) * patch.w + sx) as usize;
+            for col in 0..w {
+                let s = patch.px[sbase + col as usize];
+                let a = s >> 24;
+                if a == 0 {
+                    continue;
+                }
+                let b = s & 255;
+                let g = (s >> 8) & 255;
+                let r = (s >> 16) & 255;
+                unsafe {
+                    let d = self
+                        .pixels
+                        .add((dy + row) as usize * stride + (dx + col) as usize * 4);
+                    if a >= 255 {
+                        *d = b as u8;
+                        *d.add(1) = g as u8;
+                        *d.add(2) = r as u8;
+                        *d.add(3) = 255;
+                    } else {
+                        let inv = 255 - a;
+                        *d = (b + (u32::from(*d) * inv + 127) / 255).min(255) as u8;
+                        *d.add(1) = (g + (u32::from(*d.add(1)) * inv + 127) / 255).min(255) as u8;
+                        *d.add(2) = (r + (u32::from(*d.add(2)) * inv + 127) / 255).min(255) as u8;
+                        *d.add(3) = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Single-texel sample with the same rules as `span` (nearest or bilinear,
+/// one channel for alpha-mask textures).
+fn sample_texel(tex: &Texture, u: f32, v: f32) -> [u8; 4] {
+    let tw = tex.w as i32;
+    let th = tex.h as i32;
+    let twu = tex.w;
+    let px = tex.px.as_slice();
+    if !tex.linear {
+        let xi = ((u * tex.w as f32).floor() as i32).clamp(0, tw - 1) as usize;
+        let yi = ((v * tex.h as f32).floor() as i32).clamp(0, th - 1) as usize;
+        return unsafe { (*px.get_unchecked(yi * twu + xi)).to_array() };
+    }
+    let sx = u * tw as f32 - 0.5;
+    let sy = v * th as f32 - 0.5;
+    let x0 = sx.floor();
+    let y0 = sy.floor();
+    let fx = ((sx - x0) * 256.0) as u32;
+    let fy = ((sy - y0) * 256.0) as u32;
+    let (wx0, wy0) = (256 - fx, 256 - fy);
+    let xi0 = (x0 as i32).clamp(0, tw - 1) as usize;
+    let xi1 = ((x0 as i32) + 1).clamp(0, tw - 1) as usize;
+    let ya = (y0 as i32).clamp(0, th - 1) as usize;
+    let yb = ((y0 as i32) + 1).clamp(0, th - 1) as usize;
+    if tex.alpha_mask {
+        let a8 = unsafe {
+            let a00 = u32::from(px.get_unchecked(ya * twu + xi0).to_array()[3]);
+            let a10 = u32::from(px.get_unchecked(ya * twu + xi1).to_array()[3]);
+            let a01 = u32::from(px.get_unchecked(yb * twu + xi0).to_array()[3]);
+            let a11 = u32::from(px.get_unchecked(yb * twu + xi1).to_array()[3]);
+            let top = a00 * wx0 + a10 * fx;
+            let bot = a01 * wx0 + a11 * fx;
+            (((top * wy0 + bot * fy) + 32768) >> 16) as u8
+        };
+        return [a8; 4];
+    }
+    let p00 = unsafe { px.get_unchecked(ya * twu + xi0).to_array() };
+    let p10 = unsafe { px.get_unchecked(ya * twu + xi1).to_array() };
+    let p01 = unsafe { px.get_unchecked(yb * twu + xi0).to_array() };
+    let p11 = unsafe { px.get_unchecked(yb * twu + xi1).to_array() };
+    let mut out = [0u8; 4];
+    for k in 0..4 {
+        let top = u32::from(p00[k]) * wx0 + u32::from(p10[k]) * fx;
+        let bot = u32::from(p01[k]) * wx0 + u32::from(p11[k]) * fx;
+        out[k] = (((top * wy0 + bot * fy) + 32768) >> 16) as u8;
+    }
+    out
+}
+
+fn patch_key(
+    tex: u64,
+    col: [f32; 4],
+    w: i32,
+    h: i32,
+    phase: [f32; 2],
+    uv: [[f32; 2]; 4],
+) -> u64 {
+    let mut k = 0xcbf29ce484222325u64;
+    let mut mix = |v: u64| {
+        k ^= v;
+        k = k.wrapping_mul(0x100000001b3);
+    };
+    mix(tex);
+    mix(u64::from(w as u32) | u64::from(h as u32) << 32);
+    for c in col {
+        mix(u64::from(c.to_bits()));
+    }
+    for p in phase {
+        mix(u64::from(p.to_bits()));
+    }
+    for p in uv {
+        mix((u64::from(p[0].to_bits()) << 32) | u64::from(p[1].to_bits()));
+    }
+    k
+}
+
+/// Rasterize an axis-aligned solid-colour quad over an alpha-mask linear
+/// texture into a patch covering pixels `[qx0, qx0+w) x [qy0, qy0+h)`.
+/// Mirrors the math in `try_rect_quad` + `span` so output is bit-identical.
+#[allow(clippy::too_many_arguments)]
+fn build_patch(
+    tex: &Texture,
+    col: [f32; 4],
+    r: [f32; 4],
+    uv: [[f32; 2]; 4],
+    qx0: i32,
+    qy0: i32,
+    w: i32,
+    h: i32,
+) -> Patch {
+    let [x0f, y0f, x1f, y1f] = r;
+    let inv_w = 1.0 / (x1f - x0f);
+    let inv_h = 1.0 / (y1f - y0f);
+    let c = [
+        col[0].round().clamp(0.0, 255.0) as u32,
+        col[1].round().clamp(0.0, 255.0) as u32,
+        col[2].round().clamp(0.0, 255.0) as u32,
+        col[3].round().clamp(0.0, 255.0) as u32,
+    ];
+    let tw = tex.w as i32;
+    let th = tex.h as i32;
+    let twu = tex.w;
+    let px = tex.px.as_slice();
+    let mut out = vec![0u32; (w * h) as usize];
+    if c[3] == 0 {
+        return Patch { w, px: out };
+    }
+    for yy in 0..h {
+        let y = qy0 + yy;
+        let sy = (y as f32 + 0.5 - y0f) * inv_h;
+        let uvl = [lerp(uv[0][0], uv[2][0], sy), lerp(uv[0][1], uv[2][1], sy)];
+        let uvr = [lerp(uv[1][0], uv[3][0], sy), lerp(uv[1][1], uv[3][1], sy)];
+        let duv = [(uvr[0] - uvl[0]) * inv_w, (uvr[1] - uvl[1]) * inv_w];
+        let start = qx0 as f32 + 0.5 - x0f;
+        let mut u = uvl[0] + duv[0] * start;
+        let v = uvl[1] + duv[1] * start;
+        let sy2 = v * th as f32 - 0.5;
+        let y0f2 = sy2.floor();
+        let fy = ((sy2 - y0f2) * 256.0) as u32;
+        let ya = (y0f2 as i32).clamp(0, th - 1) as usize;
+        let yb = ((y0f2 as i32) + 1).clamp(0, th - 1) as usize;
+        let (wa, wb) = (256 - fy, fy);
+        for xx in 0..w {
+            let sx = u * tw as f32 - 0.5;
+            let x0fl = sx.floor();
+            let fx = ((sx - x0fl) * 256.0) as u32;
+            let wx0 = 256 - fx;
+            let xi0 = (x0fl as i32).clamp(0, tw - 1) as usize;
+            let xi1 = ((x0fl as i32) + 1).clamp(0, tw - 1) as usize;
+            let a8 = unsafe {
+                let a00 = u32::from(px.get_unchecked(ya * twu + xi0).to_array()[3]);
+                let a10 = u32::from(px.get_unchecked(ya * twu + xi1).to_array()[3]);
+                let a01 = u32::from(px.get_unchecked(yb * twu + xi0).to_array()[3]);
+                let a11 = u32::from(px.get_unchecked(yb * twu + xi1).to_array()[3]);
+                let top = a00 * wx0 + a10 * fx;
+                let bot = a01 * wx0 + a11 * fx;
+                ((top * wa + bot * wb) + 32768) >> 16
+            };
+            if a8 != 0 {
+                let r8 = ((c[0] * a8 + 127) / 255).min(255);
+                let g8 = ((c[1] * a8 + 127) / 255).min(255);
+                let b8 = ((c[2] * a8 + 127) / 255).min(255);
+                let al = ((c[3] * a8 + 127) / 255).min(255);
+                out[(yy * w + xx) as usize] = (al << 24) | (r8 << 16) | (g8 << 8) | b8;
+            }
+            u += duv[0];
+        }
+    }
+    Patch { w, px: out }
 }
 
 #[inline]
@@ -745,6 +1025,59 @@ mod tests {
         assert_eq!(px(7, 3), [255, 0, 0, 255]);
         assert_eq!(px(3, 2), [0, 0, 0, 0], "outside damage untouched");
         assert_eq!(px(8, 2), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn patch_cache_matches_direct_bilinear_path() {
+        let (w, h) = (40usize, 40usize);
+        let mut buf_a = vec![0u8; w * h * 4];
+        let mut buf_b = vec![0u8; w * h * 4];
+        let mut ra = SoftRenderer::new(buf_a.as_mut_ptr(), w as i32, h as i32);
+        let mut rb = SoftRenderer::new(buf_b.as_mut_ptr(), w as i32, h as i32);
+        rb.no_patches = true;
+        // 3x3 alpha-mask texture with varying coverage so bilinear shows.
+        let cov = [10u8, 40, 90, 160, 220, 250, 30, 70, 200];
+        let mut delta = TexturesDelta::default();
+        delta.push(
+            TextureId::Managed(1),
+            egui::epaint::ImageDelta {
+                image: egui::ImageData::Color(std::sync::Arc::new(egui::ColorImage {
+                    size: [3, 3],
+                    source_size: egui::vec2(3.0, 3.0),
+                    pixels: cov
+                        .iter()
+                        .map(|&v| Color32::from_rgba_premultiplied(v, v, v, v))
+                        .collect(),
+                })),
+                pos: None,
+                options: egui::TextureOptions::LINEAR,
+            },
+        );
+        ra.apply_textures(&delta);
+        rb.apply_textures(&delta);
+        let mut mesh = Mesh::default();
+        mesh.texture_id = TextureId::Managed(1);
+        mesh.add_rect_with_uv(
+            Rect::from_min_max(pos2(3.3, 2.2), pos2(15.7, 17.4)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::from_rgba_unmultiplied(30, 120, 200, 180),
+        );
+        let prim = ClippedPrimitive {
+            clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(40.0, 40.0)),
+            primitive: Primitive::Mesh(mesh),
+        };
+        ra.render(&[prim.clone()], 1.0, [255, 255, 255], None, 1);
+        rb.render(&[prim.clone()], 1.0, [255, 255, 255], None, 1);
+        assert_eq!(buf_a, buf_b, "patch path must match the direct sampling path");
+        // Second frame comes from the cache and must still match.
+        let mut buf_c = vec![0u8; w * h * 4];
+        let mut rc = SoftRenderer::new(buf_c.as_mut_ptr(), w as i32, h as i32);
+        rc.apply_textures(&delta);
+        rc.render(&[prim.clone()], 1.0, [255, 255, 255], None, 1);
+        rc.render(&[prim], 1.0, [255, 255, 255], None, 1);
+        assert!(!rc.patches.lock().unwrap().is_empty(), "patch was cached");
+        let tinted = buf_a.chunks_exact(4).any(|p| p != [255, 255, 255, 255]);
+        assert!(tinted, "quad must have painted something");
     }
 
     #[test]
