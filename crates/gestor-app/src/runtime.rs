@@ -60,6 +60,60 @@ struct Active {
     /// previous frame, the same figure eframe exposes as `cpu_usage`.
     last_cpu_ms: Option<f32>,
     painted: bool,
+    /// Fingerprint of the last frame actually submitted to the GPU. Mouse moves
+    /// that do not change the picture skip clear/paint/swap: presenting a
+    /// window costs ~5.5 ns per window pixel in DWM on this machine, so an
+    /// identical frame is pure latency.
+    last_presented: Option<u64>,
+}
+
+fn frame_fingerprint(
+    primitives: &[egui::ClippedPrimitive],
+    screen_px: [u32; 2],
+    pixels_per_point: f32,
+    textures_delta: &egui::TexturesDelta,
+) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(u64::from(screen_px[0]) << 32 | u64::from(screen_px[1]));
+    mix(u64::from(pixels_per_point.to_bits()));
+    mix(textures_delta.set.len() as u64);
+    mix(textures_delta.free.len() as u64);
+    mix(primitives.len() as u64);
+    for prim in primitives {
+        match &prim.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                mix(1);
+                mix(match mesh.texture_id {
+                    egui::TextureId::Managed(id) => id,
+                    egui::TextureId::User(id) => id | (1 << 63),
+                });
+                mix(mesh.vertices.len() as u64);
+                mix(mesh.indices.len() as u64);
+                for v in &mesh.vertices {
+                    mix(u64::from(v.pos.x.to_bits()) << 32 | u64::from(v.pos.y.to_bits()));
+                    mix(u64::from(v.uv.x.to_bits()) << 32 | u64::from(v.uv.y.to_bits()));
+                    mix(u64::from(u32::from_le_bytes(v.color.to_array())));
+                }
+                for i in &mesh.indices {
+                    mix(u64::from(*i));
+                }
+            }
+            egui::epaint::Primitive::Callback(cb) => {
+                mix(2);
+                mix(cb.rect.min.x.to_bits() as u64);
+                mix(cb.rect.min.y.to_bits() as u64);
+            }
+        }
+        mix(prim.clip_rect.min.x.to_bits() as u64);
+        mix(prim.clip_rect.min.y.to_bits() as u64);
+        mix(prim.clip_rect.max.x.to_bits() as u64);
+        mix(prim.clip_rect.max.y.to_bits() as u64);
+    }
+    hash
 }
 
 fn gl_info(gl: &glow::Context) -> String {
@@ -189,6 +243,7 @@ impl Shell {
             app,
             last_cpu_ms: None,
             painted: false,
+            last_presented: None,
         })
     }
 }
@@ -217,23 +272,35 @@ impl Active {
         let screen_px = [size.width.max(1), size.height.max(1)];
         let primitives = ctx.tessellate(shapes, pixels_per_point);
 
-        // Let the driver know we are about to present (no-op on Windows).
-        self.window.pre_present_notify();
-        self.painter
-            .clear(screen_px, self.app.clear_color());
-        self.painter.paint_and_update_textures(
+        let fingerprint = frame_fingerprint(
+            &primitives,
             screen_px,
             pixels_per_point,
-            &primitives,
-            &mut textures_delta,
+            &textures_delta,
         );
         self.last_cpu_ms = Some(frame_started.elapsed().as_secs_f32() * 1000.0);
-        if let Err(err) = self.gl_surface.swap_buffers(&self.gl_context) {
-            perf::diag(&format!("swap_buffers failed: {err}"));
-        }
-        if !self.painted {
-            self.painted = true;
-            perf::diag(&format!("first frame swapped, cpu {:.2} ms", self.last_cpu_ms.unwrap_or(0.0)));
+        if self.last_presented != Some(fingerprint) {
+            self.last_presented = Some(fingerprint);
+            // Let the driver know we are about to present (no-op on Windows).
+            self.window.pre_present_notify();
+            self.painter.clear(screen_px, self.app.clear_color());
+            self.painter.paint_and_update_textures(
+                screen_px,
+                pixels_per_point,
+                &primitives,
+                &mut textures_delta,
+            );
+            profiling::scope!("swap_buffers");
+            if let Err(err) = self.gl_surface.swap_buffers(&self.gl_context) {
+                perf::diag(&format!("swap_buffers failed: {err}"));
+            }
+            if !self.painted {
+                self.painted = true;
+                perf::diag(&format!(
+                    "first frame swapped, cpu {:.2} ms",
+                    self.last_cpu_ms.unwrap_or(0.0)
+                ));
+            }
         }
 
         let delay = viewport_output
