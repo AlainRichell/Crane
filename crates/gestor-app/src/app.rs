@@ -283,6 +283,11 @@ pub struct App {
     active_tab: Option<u64>,
     next_tab_id: u64,
     conn_icons: ConnIcons,
+    /// Table-name filter typed in the sidebar's bottom input.
+    table_filter: String,
+    /// Databases whose table listing the filter already requested (keeps it
+    /// from re-sending LoadTables every frame while the listing is in flight).
+    filter_requested: HashSet<(u64, String)>,
     perf: PerfLog,
 }
 
@@ -318,6 +323,8 @@ impl App {
             active_tab: None,
             next_tab_id: 1,
             conn_icons,
+            table_filter: String::new(),
+            filter_requested: HashSet::new(),
             perf,
         }
     }
@@ -353,6 +360,7 @@ impl App {
             db::EventKind::Connected { databases } => {
                 let name = self.connection_name(id);
                 let count = databases.len();
+                self.filter_requested.retain(|(c, _)| *c != id);
                 self.conn_state.insert(id, ConnState::Connected);
                 self.expanded_conns.insert(id);
                 self.trees.insert(
@@ -494,6 +502,7 @@ impl App {
         self.conn_state.remove(&id);
         self.trees.remove(&id);
         self.expanded_conns.remove(&id);
+        self.filter_requested.retain(|(c, _)| *c != id);
         let closed_active = self
             .active_tab
             .map(|tab_id| {
@@ -769,6 +778,54 @@ impl App {
             });
     }
 
+    /// Type-to-filter: while no text input is focused (and no dialog is open),
+    /// printable keystrokes go straight into the sidebar filter input.
+    fn capture_type_to_filter(&mut self, ui: &mut Ui) {
+        if self.dialog.is_some() || self.connect_dialog.is_some() {
+            return;
+        }
+        let fid = conn_filter_id();
+        let ctx = ui.ctx().clone();
+        if ctx.memory(|m| m.focused()) == Some(fid) {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.table_filter.clear();
+                self.filter_requested.clear();
+                ctx.memory_mut(|m| m.surrender_focus(fid));
+            }
+            return;
+        }
+        if !self.table_filter.is_empty()
+            && !ctx.egui_wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.table_filter.clear();
+            self.filter_requested.clear();
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if ui.input(|i| i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command) {
+            return;
+        }
+        let mut typed = String::new();
+        ui.input_mut(|i| {
+            i.events.retain(|e| {
+                if let egui::Event::Text(t) = e {
+                    if !t.chars().any(|c| c.is_control()) {
+                        typed.push_str(t);
+                        return false;
+                    }
+                }
+                true
+            });
+        });
+        if !typed.is_empty() {
+            self.table_filter.push_str(&typed);
+            ctx.memory_mut(|m| m.request_focus(fid));
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut Ui) {
         let p = palette();
         let mut action: Option<SidebarAction> = None;
@@ -780,6 +837,40 @@ impl App {
             .max_size(380.0)
             .frame(egui::Frame::NONE.fill(p.panel))
             .show(ui, |ui| {
+                egui::Panel::bottom("conn_filter")
+                    .resizable(false)
+                    .exact_size(34.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(p.panel)
+                            .inner_margin(egui::Margin::symmetric(8, 6)),
+                    )
+                    .show(ui, |ui| {
+                        let fid = conn_filter_id();
+                        ui.horizontal_centered(|ui| {
+                            let edit = egui::TextEdit::singleline(&mut self.table_filter)
+                                .id(fid)
+                                .hint_text("Filtrar tablas…")
+                                .desired_width(ui.available_width() - 22.0)
+                                .font(font(12.0));
+                            ui.add(edit);
+                            if !self.table_filter.is_empty() {
+                                let clr = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("✕").size(11.0).color(p.muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Limpiar filtro (Esc)");
+                                if clr.clicked() {
+                                    self.table_filter.clear();
+                                    self.filter_requested.clear();
+                                    ui.ctx().memory_mut(|m| m.surrender_focus(fid));
+                                }
+                            }
+                        });
+                    });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
@@ -805,6 +896,37 @@ impl App {
                 ui.painter()
                     .rect_filled(rule, CornerRadius::ZERO, p.border);
 
+                let filter = self.table_filter.trim().to_lowercase();
+                if filter.is_empty() {
+                    self.filter_requested.clear();
+                } else {
+                    // While filtering, every database of every connected
+                    // connection must be listed so its tables can match.
+                    let mut to_load: Vec<(u64, u64, String)> = Vec::new();
+                    for conn in &self.connections {
+                        if !matches!(self.conn_state.get(&conn.id), Some(ConnState::Connected)) {
+                            continue;
+                        }
+                        let Some(tree) = self.trees.get(&conn.id) else {
+                            continue;
+                        };
+                        let session = self.sessions.get(&conn.id).copied().unwrap_or(0);
+                        for db in &tree.databases {
+                            if !tree.tables.contains_key(db)
+                                && !self.filter_requested.contains(&(conn.id, db.clone()))
+                            {
+                                to_load.push((conn.id, session, db.clone()));
+                            }
+                        }
+                    }
+                    for (id, session, database) in to_load {
+                        self.filter_requested.insert((id, database.clone()));
+                        if let Some(tx) = self.workers.get(&id) {
+                            let _ = tx.send(db::Command::LoadTables { session, database });
+                        }
+                    }
+                }
+
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -825,6 +947,8 @@ impl App {
                             });
                             return;
                         }
+                        let filtering = !filter.is_empty();
+                        let mut any_match = false;
                         for conn in &self.connections {
                             let id = conn.id;
                             let state = self
@@ -832,7 +956,10 @@ impl App {
                                 .get(&id)
                                 .cloned()
                                 .unwrap_or(ConnState::Idle);
-                            let expanded = self.expanded_conns.contains(&id);
+                            if filtering && !matches!(state, ConnState::Connected) {
+                                continue;
+                            }
+                            let expanded = filtering || self.expanded_conns.contains(&id);
                             let (resp, rect) = conn_row(
                                 ui,
                                 conn,
@@ -846,15 +973,18 @@ impl App {
                                 .map(|pos| pos.x <= rect.min.x + 20.0)
                                 .unwrap_or(false);
                             if resp.clicked() {
-                                if on_chevron {
+                                if on_chevron && !filtering {
                                     action = Some(SidebarAction::ToggleConn(id));
                                 } else {
                                     action = Some(SidebarAction::Select(id));
                                 }
                             }
                             if resp.double_clicked() {
-                                action = Some(if matches!(state, ConnState::Connected) {
+                                action = Some(if matches!(state, ConnState::Connected) && !filtering
+                                {
                                     SidebarAction::ToggleConn(id)
+                                } else if matches!(state, ConnState::Connected) {
+                                    SidebarAction::Select(id)
                                 } else {
                                     SidebarAction::Connect(id)
                                 });
@@ -902,10 +1032,26 @@ impl App {
                                     let Some(tree) = self.trees.get(&id) else {
                                         continue;
                                     };
+                                    let mut conn_has_match = false;
                                     for db_name in &tree.databases {
-                                        let db_open = tree.expanded_dbs.contains(db_name);
+                                        if filtering {
+                                            let has = matches!(
+                                                tree.tables.get(db_name),
+                                                Some(Ok(ts))
+                                                    if ts.iter().any(|i| i
+                                                        .name
+                                                        .to_lowercase()
+                                                        .contains(&filter))
+                                            );
+                                            if !has {
+                                                continue;
+                                            }
+                                            conn_has_match = true;
+                                        }
+                                        let db_open =
+                                            filtering || tree.expanded_dbs.contains(db_name);
                                         let (db_resp, _) = db_row(ui, db_name, db_open);
-                                        if db_resp.clicked() {
+                                        if db_resp.clicked() && !filtering {
                                             action = Some(SidebarAction::ToggleDb(
                                                 id,
                                                 db_name.clone(),
@@ -927,6 +1073,14 @@ impl App {
                                                     note_row(ui, 56.0, "Sin tablas", p.muted);
                                                 }
                                                 for info in tables {
+                                                    if filtering
+                                                        && !info
+                                                            .name
+                                                            .to_lowercase()
+                                                            .contains(&filter)
+                                                    {
+                                                        continue;
+                                                    }
                                                     let active = self
                                                         .active_tab
                                                         .and_then(|tab_id| {
@@ -953,8 +1107,14 @@ impl App {
                                             }
                                         }
                                     }
+                                    if conn_has_match {
+                                        any_match = true;
+                                    }
                                 }
                             }
+                        }
+                        if filtering && !any_match {
+                            note_row(ui, 12.0, "Sin coincidencias", p.muted);
                         }
                     });
             });
@@ -1312,6 +1472,7 @@ impl App {
         }
         let events = ui.input(|i| i.events.len());
         self.poll_events();
+        self.capture_type_to_filter(ui);
         self.title_bar(ui);
         self.toolbar(ui);
         self.status_bar(ui);
@@ -1402,6 +1563,10 @@ fn win_btn(ui: &mut Ui, kind: WinBtn) -> bool {
 }
 
 // ----- sidebar rows --------------------------------------------------------
+
+fn conn_filter_id() -> egui::Id {
+    egui::Id::unique("conn_filter_input")
+}
 
 fn conn_row(
     ui: &mut Ui,
@@ -3317,6 +3482,8 @@ mod full_frame_bench {
             active_tab: Some(1),
             next_tab_id: 2,
             conn_icons,
+            table_filter: String::new(),
+            filter_requested: HashSet::new(),
             perf: PerfLog::disabled(),
         }
     }
@@ -3377,6 +3544,24 @@ mod full_frame_bench {
         );
         app.trees.insert(1, tree);
         app
+    }
+
+    #[test]
+    fn type_to_filter_captures_text_when_nothing_has_focus() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(20, 4));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            events: vec![egui::Event::Text("ta".into())],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        assert_eq!(app.table_filter, "ta", "typed text goes to the filter");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(conn_filter_id()),
+            "filter input takes keyboard focus"
+        );
     }
 
     #[test]
