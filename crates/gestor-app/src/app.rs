@@ -288,6 +288,11 @@ pub struct App {
     /// Databases whose table listing the filter already requested (keeps it
     /// from re-sending LoadTables every frame while the listing is in flight).
     filter_requested: HashSet<(u64, String)>,
+    /// Keyboard selection inside the filtered tree: (normalized filter text,
+    /// conn id, database, table). Stale snapshots simply stop matching.
+    filter_sel: Option<(String, u64, String, String)>,
+    /// Set when arrows moved the selection so the tree scrolls to it once.
+    filter_sel_changed: bool,
     perf: PerfLog,
 }
 
@@ -325,6 +330,8 @@ impl App {
             conn_icons,
             table_filter: String::new(),
             filter_requested: HashSet::new(),
+            filter_sel: None,
+            filter_sel_changed: false,
             perf,
         }
     }
@@ -786,6 +793,15 @@ impl App {
         }
         let fid = conn_filter_id();
         let ctx = ui.ctx().clone();
+        let needle_now = self.table_filter.trim().to_lowercase();
+        if needle_now.is_empty()
+            || self
+                .filter_sel
+                .as_ref()
+                .is_some_and(|(t, ..)| *t != needle_now)
+        {
+            self.filter_sel = None;
+        }
         if ctx.memory(|m| m.focused()) == Some(fid) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.table_filter.clear();
@@ -816,6 +832,54 @@ impl App {
                         egui::text::CCursor::new(n),
                     )));
                     st.store(&ctx, fid);
+                }
+            }
+            // Up/Down walk the filtered tables; Left/Right stay in the text.
+            let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+            let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+            if down || up {
+                let needle = self.table_filter.trim().to_lowercase();
+                let list = self.filtered_tables(&needle);
+                if !list.is_empty() {
+                    let cur = self.filter_sel.as_ref().and_then(|(t, c, d, n)| {
+                        if *t == needle {
+                            list.iter()
+                                .position(|x| x.0 == *c && x.1 == *d && x.2 == *n)
+                        } else {
+                            None
+                        }
+                    });
+                    let idx = match cur {
+                        Some(i) => {
+                            if down {
+                                (i + 1).min(list.len() - 1)
+                            } else {
+                                i.saturating_sub(1)
+                            }
+                        }
+                        None => match list
+                            .iter()
+                            .position(|(_, _, n)| n.to_lowercase() == needle)
+                        {
+                            Some(i) => i,
+                            None => match self.filter_suggestion(&needle) {
+                                Some(best) => list
+                                    .iter()
+                                    .position(|(_, _, n)| *n == best)
+                                    .unwrap_or(0),
+                                None => {
+                                    if down {
+                                        0
+                                    } else {
+                                        list.len() - 1
+                                    }
+                                }
+                            },
+                        },
+                    };
+                    let (cid, db, name) = &list[idx];
+                    self.filter_sel = Some((needle, *cid, db.clone(), name.clone()));
+                    self.filter_sel_changed = true;
                 }
             }
             return;
@@ -850,6 +914,34 @@ impl App {
             self.table_filter.push_str(&typed);
             ctx.memory_mut(|m| m.request_focus(fid));
         }
+    }
+
+    /// Tables shown by the sidebar for a non-empty normalized filter, in the
+    /// same order the tree paints them (navigation order for Up/Down).
+    fn filtered_tables(&self, needle: &str) -> Vec<(u64, String, String)> {
+        let mut out = Vec::new();
+        if needle.is_empty() {
+            return out;
+        }
+        for conn in &self.connections {
+            if !matches!(self.conn_state.get(&conn.id), Some(ConnState::Connected)) {
+                continue;
+            }
+            let Some(tree) = self.trees.get(&conn.id) else {
+                continue;
+            };
+            for db in &tree.databases {
+                let Some(Ok(tables)) = tree.tables.get(db) else {
+                    continue;
+                };
+                for info in tables {
+                    if info.name.to_lowercase().contains(needle) {
+                        out.push((conn.id, db.clone(), info.name.clone()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Nearest table name for inline autocomplete: prefix matches first,
@@ -911,11 +1003,14 @@ impl App {
                     )
                     .show(ui, |ui| {
                         let fid = conn_filter_id();
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.horizontal_centered(|ui| {
+                            let field_w = (ui.available_width() - 20.0).max(40.0);
                             let edit = egui::TextEdit::singleline(&mut self.table_filter)
                                 .id(fid)
                                 .hint_text("Filtrar tablas…")
-                                .desired_width(ui.available_width() - 22.0)
+                                .desired_width(field_w)
+                                .min_size(Vec2::new(field_w, 22.0))
                                 .font(font(12.0))
                                 // Keep Tab from moving focus out of the filter
                                 // (we handle it as autocomplete in capture_type_to_filter).
@@ -953,11 +1048,13 @@ impl App {
                                     );
                                 }
                             }
+                            let sense = if self.table_filter.is_empty() {
+                                Sense::hover()
+                            } else {
+                                Sense::click()
+                            };
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), sense);
                             if !self.table_filter.is_empty() {
-                                let (r, resp) = ui.allocate_exact_size(
-                                    Vec2::splat(16.0),
-                                    Sense::click(),
-                                );
                                 let hovered = resp.hovered();
                                 if hovered {
                                     ui.painter().rect_filled(
@@ -1206,8 +1303,20 @@ impl App {
                                                                 && t.table == info.name
                                                         })
                                                         .unwrap_or(false);
+                                                    let selected = filtering
+                                                        && self.filter_sel.as_ref().is_some_and(
+                                                            |(t, c, d, n)| {
+                                                                *t == filter
+                                                                    && *c == id
+                                                                    && *d == **db_name
+                                                                    && *n == info.name
+                                                            },
+                                                        );
                                                     let (table_resp, _) =
-                                                        table_row(ui, info, active);
+                                                        table_row(ui, info, active, selected);
+                                                    if selected && self.filter_sel_changed {
+                                                        table_resp.scroll_to_me(Some(Align::Center));
+                                                    }
                                                     if table_resp.double_clicked() {
                                                         action = Some(SidebarAction::OpenTable(
                                                             id,
@@ -1230,6 +1339,7 @@ impl App {
                         }
                     });
             });
+        self.filter_sel_changed = false;
 
         match action {
             None => {}
@@ -1781,11 +1891,23 @@ fn db_row(ui: &mut Ui, name: &str, expanded: bool) -> (egui::Response, Rect) {
     (resp, rect)
 }
 
-fn table_row(ui: &mut Ui, info: &db::TableInfo, active: bool) -> (egui::Response, Rect) {
+fn table_row(
+    ui: &mut Ui,
+    info: &db::TableInfo,
+    active: bool,
+    selected: bool,
+) -> (egui::Response, Rect) {
     let p = palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
     let painter = ui.painter();
-    if active {
+    if selected {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+            CornerRadius::ZERO,
+            p.accent,
+        );
+    } else if active {
         painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
     } else if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
@@ -3596,6 +3718,8 @@ mod full_frame_bench {
             conn_icons,
             table_filter: String::new(),
             filter_requested: HashSet::new(),
+            filter_sel: None,
+            filter_sel_changed: false,
             perf: PerfLog::disabled(),
         }
     }
@@ -3779,6 +3903,82 @@ mod full_frame_bench {
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid), "Tab never leaves the input");
         run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert_eq!(app.table_filter, "ventas_2024", "Enter must not clear the filter");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
+    fn arrows_navigate_filtered_tables_from_exact_or_nearest() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        app.conn_state.insert(1, ConnState::Connected);
+        app.trees.insert(
+            1,
+            ConnTree {
+                databases: vec!["bd".into()],
+                expanded_dbs: HashSet::new(),
+                tables: HashMap::from([(
+                    "bd".to_string(),
+                    Ok(vec![
+                        db::TableInfo { name: "clientes".into(), is_view: false },
+                        db::TableInfo { name: "ventas_2024".into(), is_view: false },
+                        db::TableInfo { name: "ventas_2023".into(), is_view: false },
+                        db::TableInfo { name: "ventas_historicas".into(), is_view: false },
+                    ]),
+                )]),
+            },
+        );
+        app.table_filter = "ven".into();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let arrow = |k: egui::Key| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        run(&ctx, &mut app, vec![]);
+        let fid = conn_filter_id();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        run(&ctx, &mut app, vec![]);
+        // First press: no exact match for "ven" -> nearest prefix match.
+        run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
+        assert_eq!(
+            app.filter_sel.as_ref().map(|s| (s.1, s.2.as_str(), s.3.as_str())),
+            Some((1, "bd", "ventas_2023"))
+        );
+        // Next/previous in tree order.
+        run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
+        assert_eq!(
+            app.filter_sel.as_ref().map(|s| s.3.as_str()),
+            Some("ventas_historicas")
+        );
+        run(&ctx, &mut app, arrow(egui::Key::ArrowUp));
+        assert_eq!(
+            app.filter_sel.as_ref().map(|s| s.3.as_str()),
+            Some("ventas_2023")
+        );
+        // Exact name match wins as the first pick; Left/Right don't touch it.
+        app.table_filter = "VENTAS_2024".into();
+        run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
+        assert_eq!(
+            app.filter_sel.as_ref().map(|s| s.3.as_str()),
+            Some("ventas_2024")
+        );
+        run(&ctx, &mut app, arrow(egui::Key::ArrowRight));
+        assert_eq!(
+            app.filter_sel.as_ref().map(|s| s.3.as_str()),
+            Some("ventas_2024")
+        );
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
     }
 

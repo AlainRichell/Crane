@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "gestor-app"
-version = "0.8.10"
+version = "0.8.11"
 dependencies = [
  "eframe",
  "egui-winit",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "gestor-core"
-version = "0.8.10"
+version = "0.8.11"
 dependencies = [
  "serde",
  "serde_json",
