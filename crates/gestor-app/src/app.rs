@@ -791,6 +791,27 @@ impl App {
                 self.table_filter.clear();
                 self.filter_requested.clear();
                 ctx.memory_mut(|m| m.surrender_focus(fid));
+                return;
+            }
+            let typed = self.table_filter.trim().to_string();
+            if let Some(full) = self.filter_suggestion(&typed) {
+                let needs = !typed.is_empty() && full.to_lowercase() != typed.to_lowercase();
+                if needs
+                    && ui.input_mut(|i| {
+                        let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                        let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                        tab || enter
+                    })
+                {
+                    let n = full.chars().count();
+                    self.table_filter = full;
+                    if let Some(mut st) = egui::text_edit::TextEditState::load(&ctx, fid) {
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(n),
+                        )));
+                        st.store(&ctx, fid);
+                    }
+                }
             }
             return;
         }
@@ -826,6 +847,44 @@ impl App {
         }
     }
 
+    /// Nearest table name for inline autocomplete: prefix matches first,
+    /// otherwise substring matches; shortest then alphabetical for stability.
+    fn filter_suggestion(&self, filter: &str) -> Option<String> {
+        let needle = filter.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let mut prefix: Option<&str> = None;
+        let mut any: Option<&str> = None;
+        let better = |cand: &str, cur: Option<&str>| match cur {
+            None => true,
+            Some(b) => (cand.len(), cand) < (b.len(), b),
+        };
+        for conn in &self.connections {
+            if !matches!(self.conn_state.get(&conn.id), Some(ConnState::Connected)) {
+                continue;
+            }
+            let Some(tree) = self.trees.get(&conn.id) else {
+                continue;
+            };
+            for res in tree.tables.values() {
+                let Ok(tables) = res else { continue };
+                for info in tables {
+                    let name: &str = &info.name;
+                    let lower = name.to_lowercase();
+                    if lower.starts_with(&needle) {
+                        if lower.len() > needle.len() && better(name, prefix) {
+                            prefix = Some(name);
+                        }
+                    } else if lower.contains(&needle) && better(name, any) {
+                        any = Some(name);
+                    }
+                }
+            }
+        }
+        prefix.or(any).map(str::to_string)
+    }
+
     fn sidebar(&mut self, ui: &mut Ui) {
         let p = palette();
         let mut action: Option<SidebarAction> = None;
@@ -837,6 +896,7 @@ impl App {
             .max_size(380.0)
             .frame(egui::Frame::NONE.fill(p.panel))
             .show(ui, |ui| {
+                let suggestion = self.filter_suggestion(&self.table_filter);
                 egui::Panel::bottom("conn_filter")
                     .resizable(false)
                     .exact_size(34.0)
@@ -853,17 +913,57 @@ impl App {
                                 .hint_text("Filtrar tablas…")
                                 .desired_width(ui.available_width() - 22.0)
                                 .font(font(12.0));
-                            ui.add(edit);
+                            let out = edit.show(ui);
+                            if let Some(full) = &suggestion {
+                                let typed = self.table_filter.trim().to_lowercase();
+                                if !typed.is_empty()
+                                    && full.to_lowercase().starts_with(&typed)
+                                    && full.chars().count() > typed.chars().count()
+                                {
+                                    let suffix: String = full
+                                        .chars()
+                                        .skip(typed.chars().count())
+                                        .collect();
+                                    let painter =
+                                        ui.painter().with_clip_rect(out.text_clip_rect);
+                                    painter.text(
+                                        Pos2::new(
+                                            out.galley_pos.x + out.galley.size().x,
+                                            out.galley_pos.y,
+                                        ),
+                                        Align2::LEFT_TOP,
+                                        suffix,
+                                        font(12.0),
+                                        p.muted,
+                                    );
+                                }
+                            }
                             if !self.table_filter.is_empty() {
-                                let clr = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("✕").size(11.0).color(p.muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Limpiar filtro (Esc)");
-                                if clr.clicked() {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::splat(16.0),
+                                    Sense::click(),
+                                );
+                                let hovered = resp.hovered();
+                                if hovered {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(2),
+                                        p.hover,
+                                    );
+                                }
+                                let c = r.center();
+                                let d = 3.5;
+                                let col = if hovered { p.text } else { p.muted };
+                                let stroke = Stroke::new(1.3, col);
+                                ui.painter().line_segment(
+                                    [c + Vec2::new(-d, -d), c + Vec2::new(d, d)],
+                                    stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [c + Vec2::new(d, -d), c + Vec2::new(-d, d)],
+                                    stroke,
+                                );
+                                if resp.on_hover_text("Limpiar filtro (Esc)").clicked() {
                                     self.table_filter.clear();
                                     self.filter_requested.clear();
                                     ui.ctx().memory_mut(|m| m.surrender_focus(fid));
@@ -956,9 +1056,6 @@ impl App {
                                 .get(&id)
                                 .cloned()
                                 .unwrap_or(ConnState::Idle);
-                            if filtering && !matches!(state, ConnState::Connected) {
-                                continue;
-                            }
                             let expanded = filtering || self.expanded_conns.contains(&id);
                             let (resp, rect) = conn_row(
                                 ui,
@@ -3562,6 +3659,34 @@ mod full_frame_bench {
             Some(conn_filter_id()),
             "filter input takes keyboard focus"
         );
+    }
+
+    #[test]
+    fn filter_suggestion_prefers_prefix_matches_over_substrings() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx, 3);
+        app.conn_state.insert(1, ConnState::Connected);
+        app.trees.insert(
+            1,
+            ConnTree {
+                databases: vec!["bd".into()],
+                expanded_dbs: HashSet::new(),
+                tables: HashMap::from([(
+                    "bd".to_string(),
+                    Ok(vec![
+                        db::TableInfo { name: "clientes".into(), is_view: false },
+                        db::TableInfo { name: "ventas_2024".into(), is_view: false },
+                        db::TableInfo { name: "ventas_2023".into(), is_view: false },
+                        db::TableInfo { name: "ventas_historicas".into(), is_view: false },
+                    ]),
+                )]),
+            },
+        );
+        assert_eq!(app.filter_suggestion("ven").as_deref(), Some("ventas_2023"));
+        assert_eq!(app.filter_suggestion("cli").as_deref(), Some("clientes"));
+        assert_eq!(app.filter_suggestion("2024").as_deref(), Some("ventas_2024"));
+        assert_eq!(app.filter_suggestion("zzz"), None);
+        assert_eq!(app.filter_suggestion(""), None);
     }
 
     #[test]
