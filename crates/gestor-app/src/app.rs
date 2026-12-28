@@ -794,23 +794,28 @@ impl App {
                 return;
             }
             let typed = self.table_filter.trim().to_string();
-            if let Some(full) = self.filter_suggestion(&typed) {
-                let needs = !typed.is_empty() && full.to_lowercase() != typed.to_lowercase();
-                if needs
-                    && ui.input_mut(|i| {
-                        let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
-                        let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                        tab || enter
-                    })
-                {
-                    let n = full.chars().count();
-                    self.table_filter = full;
-                    if let Some(mut st) = egui::text_edit::TextEditState::load(&ctx, fid) {
-                        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                            egui::text::CCursor::new(n),
-                        )));
-                        st.store(&ctx, fid);
-                    }
+            let suggestion = self.filter_suggestion(&typed);
+            let needs = suggestion.as_ref().is_some_and(|full| {
+                !typed.is_empty() && full.to_lowercase() != typed.to_lowercase()
+            });
+            // Tab never leaves the filter input: it completes when there is
+            // something to complete and is swallowed otherwise (so focus can
+            // never land on the clear button and get wiped by Enter).
+            let tab = ui.input_mut(|i| {
+                let plain = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                let back = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+                plain || back
+            });
+            let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if needs && (tab || enter) {
+                let full = suggestion.unwrap();
+                let n = full.chars().count();
+                self.table_filter = full;
+                if let Some(mut st) = egui::text_edit::TextEditState::load(&ctx, fid) {
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(n),
+                    )));
+                    st.store(&ctx, fid);
                 }
             }
             return;
@@ -911,7 +916,15 @@ impl App {
                                 .id(fid)
                                 .hint_text("Filtrar tablas…")
                                 .desired_width(ui.available_width() - 22.0)
-                                .font(font(12.0));
+                                .font(font(12.0))
+                                // Keep Tab from moving focus out of the filter
+                                // (we handle it as autocomplete in capture_type_to_filter).
+                                .event_filter(egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: false,
+                                });
                             let out = edit.show(ui);
                             let typed_now = self.table_filter.trim().to_string();
                             if let Some(full) = self.filter_suggestion(&typed_now) {
@@ -3716,6 +3729,57 @@ mod full_frame_bench {
             }
         }
         assert_eq!(hits.len(), 1, "ghost suffix must be painted once: {hits:?}");
+    }
+
+    #[test]
+    fn tab_in_the_filter_completes_and_never_leaves_the_input() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        app.conn_state.insert(1, ConnState::Connected);
+        app.trees.insert(
+            1,
+            ConnTree {
+                databases: vec!["bd".into()],
+                expanded_dbs: HashSet::new(),
+                tables: HashMap::from([(
+                    "bd".to_string(),
+                    Ok(vec![db::TableInfo { name: "ventas_2024".into(), is_view: false }]),
+                )]),
+            },
+        );
+        app.table_filter = "ven".into();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let key = |k: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        run(&ctx, &mut app, vec![]);
+        let fid = conn_filter_id();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        // One settled frame lets the TextEdit install its focus lock filter.
+        run(&ctx, &mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+        run(&ctx, &mut app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+        assert_eq!(app.table_filter, "ventas_2024", "Tab completes the suggestion");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(fid), "focus stays in the filter");
+        // With nothing left to complete, Tab is swallowed and Enter does not
+        // reach the clear button (filter must survive).
+        run(&ctx, &mut app, vec![key(egui::Key::Tab, egui::Modifiers::NONE)]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(fid), "Tab never leaves the input");
+        run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.table_filter, "ventas_2024", "Enter must not clear the filter");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
     }
 
     #[test]
