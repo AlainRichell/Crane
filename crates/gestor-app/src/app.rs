@@ -896,7 +896,6 @@ impl App {
             .max_size(380.0)
             .frame(egui::Frame::NONE.fill(p.panel))
             .show(ui, |ui| {
-                let suggestion = self.filter_suggestion(&self.table_filter);
                 egui::Panel::bottom("conn_filter")
                     .resizable(false)
                     .exact_size(34.0)
@@ -914,18 +913,21 @@ impl App {
                                 .desired_width(ui.available_width() - 22.0)
                                 .font(font(12.0));
                             let out = edit.show(ui);
-                            if let Some(full) = &suggestion {
-                                let typed = self.table_filter.trim().to_lowercase();
-                                if !typed.is_empty()
-                                    && full.to_lowercase().starts_with(&typed)
-                                    && full.chars().count() > typed.chars().count()
+                            let typed_now = self.table_filter.trim().to_string();
+                            if let Some(full) = self.filter_suggestion(&typed_now) {
+                                let lower_typed = typed_now.to_lowercase();
+                                if !lower_typed.is_empty()
+                                    && full.to_lowercase().starts_with(&lower_typed)
+                                    && full.chars().count() > typed_now.chars().count()
                                 {
                                     let suffix: String = full
                                         .chars()
-                                        .skip(typed.chars().count())
+                                        .skip(typed_now.chars().count())
                                         .collect();
+                                    // text_clip_rect only covers the typed text;
+                                    // clip to the whole field so the ghost shows.
                                     let painter =
-                                        ui.painter().with_clip_rect(out.text_clip_rect);
+                                        ui.painter().with_clip_rect(out.response.rect);
                                     painter.text(
                                         Pos2::new(
                                             out.galley_pos.x + out.galley.size().x,
@@ -3659,6 +3661,61 @@ mod full_frame_bench {
             Some(conn_filter_id()),
             "filter input takes keyboard focus"
         );
+    }
+
+    #[test]
+    fn ghost_completion_is_painted_and_not_clipped_away() {
+        fn walk(sh: &egui::Shape, needle: &str, out: &mut Vec<(String, Pos2)>) {
+            match sh {
+                egui::Shape::Text(t) => {
+                    let s = t.galley.text().to_string();
+                    if s == needle {
+                        out.push((s, t.pos));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        app.conn_state.insert(1, ConnState::Connected);
+        app.trees.insert(
+            1,
+            ConnTree {
+                databases: vec!["bd".into()],
+                expanded_dbs: HashSet::new(),
+                tables: HashMap::from([(
+                    "bd".to_string(),
+                    Ok(vec![db::TableInfo { name: "ventas_2024".into(), is_view: false }]),
+                )]),
+            },
+        );
+        app.table_filter = "ven".into();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.ui(ui, None));
+        let mut hits = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, "tas_2024", &mut hits);
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.text() == "tas_2024" {
+                    assert!(
+                        cs.clip_rect.max.x > t.pos.x + 1.0 && cs.clip_rect.max.y > t.pos.y,
+                        "ghost clip {:?} hides text at {:?}",
+                        cs.clip_rect,
+                        t.pos
+                    );
+                }
+            }
+        }
+        assert_eq!(hits.len(), 1, "ghost suffix must be painted once: {hits:?}");
     }
 
     #[test]
