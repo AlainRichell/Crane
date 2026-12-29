@@ -4282,8 +4282,80 @@ fn multi_insert(ed: &mut CellEditState, text: &str) {
     ed.anchor = at;
 }
 
-/// Keyboard driver for multi-cell editing: typing, Backspace/Delete and
-/// arrows apply to every editor simultaneously (VS Code multi-cursor style);
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn word_left(buffer: &[char], from: usize) -> usize {
+    let mut i = from.min(buffer.len());
+    while i > 0 && !is_word_char(buffer[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && is_word_char(buffer[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+fn word_right(buffer: &[char], from: usize) -> usize {
+    let n = buffer.len();
+    let mut i = from.min(n);
+    while i < n && !is_word_char(buffer[i]) {
+        i += 1;
+    }
+    while i < n && is_word_char(buffer[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Consumes one arrow press: (direction -1/+1, extend = Shift, word = Ctrl).
+fn take_arrow(ui: &Ui) -> Option<(i8, bool, bool)> {
+    let ctrl_shift = egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT);
+    let ctrl = egui::Modifiers::CTRL;
+    let shift = egui::Modifiers::SHIFT;
+    let none = egui::Modifiers::NONE;
+    for (mods, extend, word) in [
+        (ctrl_shift, true, true),
+        (ctrl, false, true),
+        (shift, true, false),
+        (none, false, false),
+    ] {
+        for (key, dir) in [
+            (egui::Key::ArrowLeft, -1i8),
+            (egui::Key::ArrowRight, 1i8),
+        ] {
+            if ui.input_mut(|i| i.consume_key(mods, key)) {
+                return Some((dir, extend, word));
+            }
+        }
+    }
+    None
+}
+
+/// Consumes one Home/End press: (direction -1/+1, extend = Shift).
+fn take_edge(ui: &Ui) -> Option<(i8, bool)> {
+    let ctrl_shift = egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT);
+    let ctrl = egui::Modifiers::CTRL;
+    let shift = egui::Modifiers::SHIFT;
+    let none = egui::Modifiers::NONE;
+    for (mods, extend) in [
+        (ctrl_shift, true),
+        (ctrl, false),
+        (shift, true),
+        (none, false),
+    ] {
+        for (key, dir) in [(egui::Key::Home, -1i8), (egui::Key::End, 1i8)] {
+            if ui.input_mut(|i| i.consume_key(mods, key)) {
+                return Some((dir, extend));
+            }
+        }
+    }
+    None
+}
+
+/// Keyboard driver for multi-cell editing: typing, Backspace/Delete, arrows,
+/// Home/End, Ctrl+A and modifier variants apply to every editor at once;
 /// Enter commits all, Esc cancels all, Up/Down do not change cells.
 fn handle_multi_edit_keys(
     ui: &Ui,
@@ -4413,17 +4485,52 @@ fn handle_multi_edit_keys(
         }
         return;
     }
-    let left = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
-    let right = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
-    if left || right {
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
         for ed in &mut state.editors {
-            if ed.anchor != ed.cursor {
+            ed.anchor = 0;
+            ed.cursor = ed.buffer.len();
+        }
+        return;
+    }
+    if let Some((dir, extend)) = take_edge(ui) {
+        for ed in &mut state.editors {
+            let edge = if dir < 0 { 0 } else { ed.buffer.len() };
+            ed.cursor = edge;
+            if !extend {
+                ed.anchor = edge;
+            }
+        }
+        return;
+    }
+    if let Some((dir, extend, word)) = take_arrow(ui) {
+        let left = dir < 0;
+        for ed in &mut state.editors {
+            if extend {
+                ed.cursor = if word {
+                    if left {
+                        word_left(&ed.buffer, ed.cursor)
+                    } else {
+                        word_right(&ed.buffer, ed.cursor)
+                    }
+                } else if left {
+                    ed.cursor.saturating_sub(1)
+                } else {
+                    (ed.cursor + 1).min(ed.buffer.len())
+                };
+            } else if ed.anchor != ed.cursor {
                 let (a, b) = if ed.anchor <= ed.cursor {
                     (ed.anchor, ed.cursor)
                 } else {
                     (ed.cursor, ed.anchor)
                 };
                 ed.cursor = if left { a } else { b };
+                ed.anchor = ed.cursor;
+            } else if word {
+                ed.cursor = if left {
+                    word_left(&ed.buffer, ed.cursor)
+                } else {
+                    word_right(&ed.buffer, ed.cursor)
+                };
                 ed.anchor = ed.cursor;
             } else if left {
                 ed.cursor = ed.cursor.saturating_sub(1);
@@ -7078,6 +7185,105 @@ mod full_frame_bench {
         assert!(app.status.is_empty() || !app.status.contains("actualizadas"));
         assert!(rx.try_recv().is_err());
         run(&ctx, &mut app, key(egui::Key::Escape));
+    }
+
+    #[test]
+    fn multi_edit_text_shortcuts_apply_to_every_cell() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 3));
+        app.tabs[0].editable = Ok(vec!["columna_0".into()]);
+        app.tabs[0].grid_focus = true;
+        app.tabs[0].selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 1,
+            focus_row: 0,
+            focus_col: 2,
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            app.preprocess_input(&mut input);
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let key = |k: egui::Key, m: egui::Modifiers| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: m,
+            }]
+        };
+        let ctrl = egui::Modifiers::CTRL;
+        let shift = egui::Modifiers::SHIFT;
+        let ctrl_shift = ctrl.plus(shift);
+        let none = egui::Modifiers::NONE;
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, key(egui::Key::Enter, none));
+        {
+            let state = app.tabs[0].multi_edit.as_mut().expect("multi edit starts");
+            assert_eq!(state.editors.len(), 2);
+            for (i, ed) in state.editors.iter_mut().enumerate() {
+                let text = if i == 0 {
+                    "uno dos tres"
+                } else {
+                    "alfa_beta gamma"
+                };
+                ed.buffer = text.chars().collect();
+                ed.anchor = ed.buffer.len();
+                ed.cursor = ed.buffer.len();
+            }
+        }
+        let snap = |app: &App| -> Vec<(usize, usize)> {
+            app.tabs[0]
+                .multi_edit
+                .as_ref()
+                .unwrap()
+                .editors
+                .iter()
+                .map(|e| (e.anchor, e.cursor))
+                .collect()
+        };
+        // Ctrl+Shift+Left selects the previous word in each editor.
+        run(&ctx, &mut app, key(egui::Key::ArrowLeft, ctrl_shift));
+        assert_eq!(snap(&app), vec![(12, 8), (15, 10)]);
+        // Shift+Left extends one character, keeping each anchor.
+        run(&ctx, &mut app, key(egui::Key::ArrowLeft, shift));
+        assert_eq!(snap(&app), vec![(12, 7), (15, 9)]);
+        // Plain Right collapses the selection to its right edge.
+        run(&ctx, &mut app, key(egui::Key::ArrowRight, none));
+        assert_eq!(snap(&app), vec![(12, 12), (15, 15)]);
+        // Home / End move to each editor's own start / end.
+        run(&ctx, &mut app, key(egui::Key::Home, none));
+        assert_eq!(snap(&app), vec![(0, 0), (0, 0)]);
+        // Ctrl+Right moves word by word.
+        run(&ctx, &mut app, key(egui::Key::ArrowRight, ctrl));
+        assert_eq!(snap(&app), vec![(3, 3), (9, 9)]);
+        run(&ctx, &mut app, key(egui::Key::ArrowRight, ctrl));
+        assert_eq!(snap(&app), vec![(7, 7), (15, 15)]);
+        // Ctrl+Shift+Left selects words from the caret.
+        run(&ctx, &mut app, key(egui::Key::ArrowLeft, ctrl_shift));
+        assert_eq!(snap(&app), vec![(7, 4), (15, 10)]);
+        run(&ctx, &mut app, key(egui::Key::End, none));
+        assert_eq!(snap(&app), vec![(12, 12), (15, 15)]);
+        // Shift+Home selects from the caret to the start.
+        run(&ctx, &mut app, key(egui::Key::Home, shift));
+        assert_eq!(snap(&app), vec![(12, 0), (15, 0)]);
+        // Ctrl+A selects every editor's whole text (lengths differ).
+        run(&ctx, &mut app, key(egui::Key::ArrowRight, none));
+        run(&ctx, &mut app, key(egui::Key::A, ctrl));
+        assert_eq!(snap(&app), vec![(0, 12), (0, 15)]);
+        // Ctrl+Home / Ctrl+Shift+End behave like Home/End on single-line cells.
+        run(&ctx, &mut app, key(egui::Key::Home, ctrl));
+        assert_eq!(snap(&app), vec![(0, 0), (0, 0)]);
+        run(&ctx, &mut app, key(egui::Key::End, ctrl_shift));
+        assert_eq!(snap(&app), vec![(0, 12), (0, 15)]);
+        run(&ctx, &mut app, key(egui::Key::ArrowLeft, none));
+        assert_eq!(snap(&app), vec![(0, 0), (0, 0)]);
     }
 
     #[test]
