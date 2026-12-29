@@ -706,8 +706,8 @@ impl App {
     /// step after the last completed field of the last filter.
     fn focus_builder(&mut self, tab_pos: usize) {
         self.qb.cursor = self.tabs[tab_pos].builder.initial_step();
-        self.qb.popup = None;
         self.qb.focus = true;
+        qb_open_cursor_popup(&self.tabs[tab_pos], &mut self.qb);
         let ctx = self.ctx.clone();
         ctx.memory_mut(|m| {
             if let Some(f) = m.focused() {
@@ -1032,8 +1032,6 @@ impl App {
                             .map(|c| (*c).clone())
                         {
                             qb_apply_choice(&mut self.tabs[pos], &mut self.qb, row, step, choice);
-                        } else {
-                            self.qb.popup = None;
                         }
                     } else if step == BuilderStep::Column
                         && self.tabs[pos].builder.filters[row].column.is_none()
@@ -1063,6 +1061,7 @@ impl App {
                     });
                     if ok {
                         qb_add_filter(&mut self.tabs[pos].builder, &mut self.qb);
+                        qb_open_cursor_popup(&self.tabs[pos], &mut self.qb);
                     }
                 }
             }
@@ -2444,6 +2443,22 @@ fn qb_open_popup(
     });
 }
 
+/// Open the dropdown for the cursor's current Column/Operator step (menus
+/// appear as soon as a selector gets keyboard focus).
+fn qb_open_cursor_popup(tab: &TableTab, qb: &mut BuilderUi) {
+    let (row, step) = qb.cursor;
+    if step == BuilderStep::Value || row >= tab.builder.filters.len() {
+        qb.popup = None;
+        return;
+    }
+    let columns: Vec<String> = tab
+        .data
+        .as_ref()
+        .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+    qb_open_popup(&tab.builder, qb, row, step, &columns);
+}
+
 fn qb_add_filter(builder: &mut BuilderState, qb: &mut BuilderUi) {
     builder.filters.push(FilterDraft {
         column: None,
@@ -2495,6 +2510,7 @@ fn qb_apply_choice(
     if add_row {
         qb_add_filter(&mut tab.builder, qb);
     }
+    qb_open_cursor_popup(tab, qb);
 }
 
 fn qb_field(
@@ -2577,9 +2593,13 @@ fn qb_render_popup(
                 .show(ui, |ui| {
                     ui.set_width(width - 8.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
+                    // Lists with 4+ options keep a 5-row viewport (stable height
+                    // while typing); longer lists cap at ~9 rows and scroll.
+                    let min_rows_h = if all.len() >= 4 { 5.0 * 21.0 } else { 0.0 };
                     egui::ScrollArea::vertical()
                         .max_height(190.0)
                         .show(ui, |ui| {
+                            ui.set_min_height(min_rows_h);
                             if visible.is_empty() {
                                 ui.label(
                                     RichText::new("Sin coincidencias").size(11.0).color(p.muted),
@@ -2668,8 +2688,8 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
             );
             if head.clicked() {
                 qb.focus = true;
-                qb.popup = None;
                 qb.cursor = tab.builder.initial_step();
+                qb_open_cursor_popup(tab, qb);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let apply_btn = ui.add(
@@ -2688,7 +2708,7 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
                     tab.builder = BuilderState::new();
                     if qb.focus {
                         qb.cursor = (0, BuilderStep::Column);
-                        qb.popup = None;
+                        qb_open_cursor_popup(tab, qb);
                     }
                 }
                 let sql_label = if tab.builder.show_sql {
@@ -2751,13 +2771,26 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
                 }
 
                 let focused_col = qb.focus && qb.cursor == (index, BuilderStep::Column);
-                let col_label = draft.column.clone().unwrap_or_else(|| "Columna".into());
+                let col_search = qb
+                    .popup
+                    .as_ref()
+                    .filter(|p| p.row == index && p.step == BuilderStep::Column)
+                    .map(|p| p.search.clone())
+                    .unwrap_or_default();
+                let (col_label, col_placeholder) = if col_search.is_empty() {
+                    (
+                        draft.column.clone().unwrap_or_else(|| "Columna".into()),
+                        draft.column.is_none(),
+                    )
+                } else {
+                    (col_search, false)
+                };
                 let col_resp = qb_field(
                     ui,
                     &p,
                     150.0,
                     &col_label,
-                    draft.column.is_none(),
+                    col_placeholder,
                     focused_col,
                     row_enabled,
                 );
@@ -2767,11 +2800,22 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
                 }
 
                 let focused_op = qb.focus && qb.cursor == (index, BuilderStep::Operator);
+                let op_search = qb
+                    .popup
+                    .as_ref()
+                    .filter(|p| p.row == index && p.step == BuilderStep::Operator)
+                    .map(|p| p.search.clone())
+                    .unwrap_or_default();
+                let op_label = if op_search.is_empty() {
+                    draft.operator.name().to_string()
+                } else {
+                    op_search
+                };
                 let op_resp = qb_field(
                     ui,
                     &p,
                     118.0,
-                    draft.operator.name(),
+                    &op_label,
                     false,
                     focused_op,
                     row_enabled,
@@ -2847,6 +2891,7 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
             if ui.add(egui::Button::new("+ Filtro")).clicked() {
                 qb.focus = true;
                 qb_add_filter(&mut tab.builder, qb);
+                qb_open_cursor_popup(tab, qb);
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Orden").size(11.0).color(p.muted));
@@ -4743,6 +4788,13 @@ mod full_frame_bench {
         app.workers.insert(1, tx);
         app.focus_builder(0);
         assert_eq!(app.qb.cursor, (0, BuilderStep::Column));
+        assert!(
+            app.qb
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.row == 0 && p.step == BuilderStep::Column),
+            "focusing a selector opens its menu right away"
+        );
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
         let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
@@ -4774,6 +4826,23 @@ mod full_frame_bench {
             Some("columna_1")
         );
         assert_eq!(app.qb.cursor, (0, BuilderStep::Operator));
+        assert!(
+            app.qb
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.row == 0 && p.step == BuilderStep::Operator),
+            "advancing to Operator opens its menu right away"
+        );
+        // Garbage search never commits an invalid operator: Enter keeps the
+        // popup open and the stored operator unchanged.
+        run(&ctx, &mut app, text("zzz"));
+        run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.tabs[0].builder.filters[0].operator, Operator::Eq);
+        assert!(app.qb.popup.is_some());
+        for _ in 0..3 {
+            run(&ctx, &mut app, vec![key(egui::Key::Backspace, egui::Modifiers::NONE)]);
+        }
+        assert_eq!(app.qb.popup.as_ref().map(|p| p.search.as_str()), Some(""));
         // Operator search + Enter advances to Value.
         run(&ctx, &mut app, text("cont"));
         run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
