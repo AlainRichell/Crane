@@ -4695,29 +4695,37 @@ fn paint_grid_content(
             header_top..=header_bottom,
             Stroke::new(1.0, p.border),
         );
-        // Sort triangle at the right edge: always visible on the sorted
-        // column, and on hover for any other header.
+        // Sort indicator at the right edge: a small badge filled with the
+        // header background masks any text under it; the arrow is always
+        // visible on the sorted column and on hover for the other headers.
         let sorted = sort.filter(|(c, _)| *c == col);
         if sorted.is_some() || header_hover_col == Some(col) {
             let dir = sorted.map(|(_, d)| d).unwrap_or(SortDir::Asc);
-            let cx = x + widths[col] - 12.0;
+            let hovered = header_hover_col == Some(col);
+            let cx = x + widths[col] - 13.0;
             let cy = header_y + GRID_HEADER_H * 0.5;
+            let badge = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(16.0, 16.0));
+            header_data.rect_filled(
+                badge,
+                CornerRadius::same(3),
+                if hovered { p.hover } else { p.panel },
+            );
             let points = if dir == SortDir::Asc {
                 vec![
-                    Pos2::new(cx, cy - 3.0),
-                    Pos2::new(cx - 4.5, cy + 3.0),
-                    Pos2::new(cx + 4.5, cy + 3.0),
+                    Pos2::new(cx, cy - 2.3),
+                    Pos2::new(cx - 3.9, cy + 2.1),
+                    Pos2::new(cx + 3.9, cy + 2.1),
                 ]
             } else {
                 vec![
-                    Pos2::new(cx, cy + 3.0),
-                    Pos2::new(cx - 4.5, cy - 3.0),
-                    Pos2::new(cx + 4.5, cy - 3.0),
+                    Pos2::new(cx, cy + 2.3),
+                    Pos2::new(cx - 3.9, cy - 2.1),
+                    Pos2::new(cx + 3.9, cy - 2.1),
                 ]
             };
             header_data.add(egui::Shape::convex_polygon(
                 points,
-                Color32::BLACK,
+                p.text,
                 Stroke::NONE,
             ));
         }
