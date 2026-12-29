@@ -334,6 +334,9 @@ struct GridCache {
     /// within its own group (pinned stays within pinned, unpinned within
     /// unpinned).
     reorder: Option<(usize, usize)>,
+    /// Pointer press started on the header (selecting/sorting/resizing); the
+    /// body drag handler ignores it so a header click keeps its selection.
+    header_press: bool,
 }
 
 impl GridCache {
@@ -353,6 +356,7 @@ impl GridCache {
             pinned: HashSet::new(),
             pinned_count: 0,
             reorder: None,
+            header_press: false,
         }
     }
 
@@ -364,6 +368,7 @@ impl GridCache {
         self.order.clear();
         self.resize = None;
         self.reorder = None;
+        self.header_press = false;
     }
 }
 
@@ -419,6 +424,8 @@ struct CellEditState {
 /// to every editor, each with its own content and caret).
 struct MultiEdit {
     editors: Vec<CellEditState>,
+    /// Shared blink clock for every cursor (reset by any edit key).
+    last_activity: f64,
 }
 
 /// One cell change produced by the editor, dispatched by `tab_body`.
@@ -4217,6 +4224,7 @@ fn try_begin_multi_edit(
     edit: &mut Option<CellEdit>,
     multi: &mut Option<MultiEdit>,
     outcome: &mut GridOutcome,
+    now: f64,
 ) -> bool {
     if pending_update {
         return true;
@@ -4248,7 +4256,10 @@ fn try_begin_multi_edit(
         });
     }
     *edit = None;
-    *multi = Some(MultiEdit { editors });
+    *multi = Some(MultiEdit {
+        editors,
+        last_activity: now,
+    });
     true
 }
 
@@ -4457,6 +4468,7 @@ fn handle_multi_edit_keys(
         });
     });
     if !typed.is_empty() {
+        state.last_activity = ui.input(|i| i.time);
         for ed in &mut state.editors {
             multi_insert(ed, &typed);
         }
@@ -4465,6 +4477,7 @@ fn handle_multi_edit_keys(
     let backspace = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
     let delete = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
     if backspace || delete {
+        state.last_activity = ui.input(|i| i.time);
         for ed in &mut state.editors {
             if multi_delete_selection(ed) {
                 continue;
@@ -4483,6 +4496,7 @@ fn handle_multi_edit_keys(
         return;
     }
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
+        state.last_activity = ui.input(|i| i.time);
         for ed in &mut state.editors {
             ed.anchor = 0;
             ed.cursor = ed.buffer.len();
@@ -4490,6 +4504,7 @@ fn handle_multi_edit_keys(
         return;
     }
     if let Some((dir, extend)) = take_edge(ui) {
+        state.last_activity = ui.input(|i| i.time);
         for ed in &mut state.editors {
             let edge = if dir < 0 { 0 } else { ed.buffer.len() };
             ed.cursor = edge;
@@ -4500,6 +4515,7 @@ fn handle_multi_edit_keys(
         return;
     }
     if let Some((dir, extend, word)) = take_arrow(ui) {
+        state.last_activity = ui.input(|i| i.time);
         let left = dir < 0;
         for ed in &mut state.editors {
             if extend {
@@ -4691,6 +4707,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                 edit,
                 multi_edit,
                 &mut outcome,
+                ui.input(|i| i.time),
             ) {
                 if let Some((row, data_col)) =
                     selected_cell_coords(data, grid, Some(sel)).first().copied()
@@ -4785,6 +4802,9 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                 .copied()
                 .unwrap_or(0.0);
             let pane_left = pinned_right_h + pinned_w;
+            if !primary_down {
+                grid.header_press = false;
+            }
 
             // Active resize drag.
             if let Some((data_col, start_x, start_w)) = grid.resize {
@@ -4851,6 +4871,9 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                             let data_col = grid.vis_order[v];
                             let on_grip = (pos.x - right).abs() <= 3.5;
                             let on_sort = pos.x >= right - 21.0 && pos.x <= right - 5.0;
+                            if primary_pressed {
+                                grid.header_press = true;
+                            }
                             if on_grip {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                                 if primary_pressed && data_col < grid.widths.len() {
@@ -4987,8 +5010,9 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                                 *grid_focus = true;
                             }
                         }
-                    } else if let (Some(pos), Some(current)) =
-                        (ui.input(|i| i.pointer.latest_pos()), *selection)
+                    } else if !grid.header_press
+                        && let (Some(pos), Some(current)) =
+                            (ui.input(|i| i.pointer.latest_pos()), *selection)
                     {
                         let body_top = origin.y + GRID_HEADER_H;
                         let row = (((pos.y - body_top) / GRID_ROW_H).floor())
@@ -5256,6 +5280,19 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             if let Some(state) = multi_edit.as_ref() {
                 let p = palette();
                 let painter_all = ui.painter();
+                let cursor_style = ui.visuals().text_cursor.clone();
+                let total = (cursor_style.on_duration + cursor_style.off_duration).max(0.001);
+                let elapsed = (ui.input(|i| i.time) - state.last_activity).max(0.0) as f32;
+                let phase = elapsed % total;
+                let cursor_on = !cursor_style.blink || phase < cursor_style.on_duration;
+                let window_focused = ui.input(|i| i.focused);
+                if cursor_style.blink && window_focused {
+                    ui.request_repaint_after_secs(if cursor_on {
+                        cursor_style.on_duration - phase
+                    } else {
+                        total - phase
+                    });
+                }
                 for ed in &state.editors {
                     if ed.row >= data.row_count() || ed.col >= grid.widths.len() {
                         continue;
@@ -5322,7 +5359,9 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                     } else {
                         galley.pos_from_cursor(egui::text::CCursor::new(ed.cursor)).min.x
                     };
-                    cp.vline(cx, ty..=(ty + galley.size().y), Stroke::new(1.5, p.text));
+                    if cursor_on && window_focused {
+                        cp.vline(cx, ty..=(ty + galley.size().y), Stroke::new(1.5, p.text));
+                    }
                     cp.rect_stroke(
                         rect,
                         CornerRadius::ZERO,
@@ -6167,6 +6206,60 @@ mod pinned_gutter_tests {
                 "ppp {ppp}: row-number gutter jittered horizontally: {gutter_x:?}"
             );
         }
+    }
+
+    #[test]
+    fn header_click_selects_whole_column_and_ignores_hold_drag() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(6);
+        let out = run_frame(&ctx, &mut tab, vec![]);
+        let header = text_positions(&out, &["col0"]);
+        assert!(!header.is_empty(), "header col0 should be painted");
+        let pos = Pos2::new(header[0].1 + 4.0, header[0].2 + 5.0);
+        let _ = run_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pos)]);
+        let press = |pressed: bool| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let _ = run_frame(&ctx, &mut tab, press(true));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 5,
+                focus_col: 0,
+            }),
+            "plain header press selects the whole column"
+        );
+        // Holding the button on the header must not shrink the selection to row 0.
+        let _ = run_frame(&ctx, &mut tab, vec![]);
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 5,
+                focus_col: 0,
+            }),
+            "selection survives the frames while the header is held down"
+        );
+        let _ = run_frame(&ctx, &mut tab, press(false));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 5,
+                focus_col: 0,
+            }),
+            "release keeps the whole-column selection"
+        );
     }
 
     #[test]
