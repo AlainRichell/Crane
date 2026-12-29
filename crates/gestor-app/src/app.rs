@@ -368,6 +368,8 @@ pub struct App {
     filter_sel_changed: bool,
     /// Query-builder keyboard focus / dropdown state.
     qb: BuilderUi,
+    /// Tab (false) / Shift+Tab (true) decoded before egui sees the event.
+    qb_tab: Option<bool>,
     perf: PerfLog,
 }
 
@@ -408,6 +410,7 @@ impl App {
             filter_sel: None,
             filter_sel_changed: false,
             qb: BuilderUi::new(),
+            qb_tab: None,
             perf,
         }
     }
@@ -880,6 +883,30 @@ impl App {
             });
     }
 
+    /// Strip Tab / Shift+Tab from the raw input before egui runs: while the
+    /// builder owns the keyboard they mean step navigation, and egui's focus
+    /// system reads raw events before our UI could consume them.
+    pub fn preprocess_input(&mut self, raw: &mut egui::RawInput) {
+        if !self.qb.focus {
+            return;
+        }
+        raw.events.retain(|e| {
+            if let egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } = e
+            {
+                if !modifiers.ctrl && !modifiers.alt && !modifiers.command {
+                    self.qb_tab = Some(modifiers.shift);
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
     /// Keyboard driver for the query builder: type-to-search dropdowns on
     /// Column/Operator (Up/Down move the highlight, Enter picks and advances),
     /// free text on Value (Enter adds a new filter row when non-empty) and
@@ -951,6 +978,53 @@ impl App {
         }
         if self.qb.popup.as_ref().is_some_and(|p| p.row != row || p.step != step) {
             self.qb.popup = None;
+        }
+        // Tab / Shift+Tab: step navigation only, never adds filters. Tab with
+        // a menu open first commits the highlighted option (like Enter).
+        let tab = self.qb_tab.take().or_else(|| {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                Some(false)
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        if let Some(shift) = tab {
+            if !shift {
+                if step != BuilderStep::Value {
+                    if let Some(popup) = self.qb.popup.clone() {
+                        let columns: Vec<String> = self.tabs[pos]
+                            .data
+                            .as_ref()
+                            .map(|d| {
+                                d.columns().iter().map(|c| c.name().to_string()).collect()
+                            })
+                            .unwrap_or_default();
+                        let all = qb_choices(step, &columns);
+                        let vis = qb_visible_choices(&all, &popup.search);
+                        if let Some((_, choice)) = vis
+                            .get(popup.highlight.min(vis.len().saturating_sub(1)))
+                            .map(|c| (*c).clone())
+                        {
+                            qb_apply_choice_in_place(
+                                &mut self.tabs[pos].builder,
+                                row,
+                                step,
+                                choice,
+                            );
+                        }
+                    }
+                }
+                let next = qb_move_step(&self.tabs[pos].builder, (row, step), true);
+                self.qb.cursor = next;
+                qb_open_cursor_popup(&self.tabs[pos], &mut self.qb);
+            } else {
+                let prev = qb_move_step(&self.tabs[pos].builder, (row, step), false);
+                self.qb.cursor = prev;
+                qb_open_cursor_popup(&self.tabs[pos], &mut self.qb);
+            }
+            return;
         }
         match step {
             BuilderStep::Column | BuilderStep::Operator => {
@@ -2441,6 +2515,65 @@ fn qb_open_popup(
         highlight,
         scroll_to: true,
     });
+}
+
+/// Elements visited by Tab/Shift+Tab, in forward order: Column, Operator and
+/// (only when the operator takes one) Value, per enabled filter row.
+fn qb_steps(builder: &BuilderState) -> Vec<(usize, BuilderStep)> {
+    let mut out = Vec::new();
+    for (i, d) in builder.filters.iter().enumerate() {
+        if !d.enabled {
+            continue;
+        }
+        out.push((i, BuilderStep::Column));
+        out.push((i, BuilderStep::Operator));
+        if d.operator.needs_value() {
+            out.push((i, BuilderStep::Value));
+        }
+    }
+    out
+}
+
+fn qb_move_step(
+    builder: &BuilderState,
+    cur: (usize, BuilderStep),
+    forward: bool,
+) -> (usize, BuilderStep) {
+    let steps = qb_steps(builder);
+    match steps.iter().position(|s| *s == cur) {
+        Some(i) if forward => steps.get(i + 1).copied().unwrap_or(cur),
+        Some(i) if i > 0 => steps[i - 1],
+        _ => cur,
+    }
+}
+
+/// Apply a dropdown choice to the draft without moving the cursor or adding
+/// rows (Tab confirms the highlighted option, then navigates on its own).
+fn qb_apply_choice_in_place(
+    builder: &mut BuilderState,
+    row: usize,
+    step: BuilderStep,
+    choice: QbChoice,
+) {
+    if let Some(d) = builder.filters.get_mut(row) {
+        match (step, choice) {
+            (BuilderStep::Column, QbChoice::NoColumn) => {
+                d.column = None;
+                d.operator_confirmed = false;
+            }
+            (BuilderStep::Column, QbChoice::Column(c)) => {
+                if d.column.as_deref() != Some(c.as_str()) {
+                    d.operator_confirmed = false;
+                }
+                d.column = Some(c);
+            }
+            (BuilderStep::Operator, QbChoice::Op(op)) => {
+                d.operator = op;
+                d.operator_confirmed = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Open the dropdown for the cursor's current Column/Operator step (menus
@@ -4455,6 +4588,7 @@ mod full_frame_bench {
             filter_sel: None,
             filter_sel_changed: false,
             qb: BuilderUi::new(),
+            qb_tab: None,
             perf: PerfLog::disabled(),
         }
     }
@@ -4883,6 +5017,110 @@ mod full_frame_bench {
         );
         assert!(app.tabs[0].pending, "Ctrl+Enter applies the query");
         assert!(app.qb.focus, "builder keeps keyboard focus after applying");
+    }
+
+    #[test]
+    fn builder_tab_navigation_moves_only_and_commits_highlighted() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(20, 4));
+        app.tabs[0].builder.filters = vec![
+            FilterDraft {
+                column: Some("columna_0".into()),
+                operator: Operator::Eq,
+                value: "a".into(),
+                join: Join::And,
+                enabled: true,
+                operator_confirmed: true,
+            },
+            FilterDraft {
+                column: Some("columna_1".into()),
+                operator: Operator::Eq,
+                value: String::new(),
+                join: Join::And,
+                enabled: false,
+                operator_confirmed: true,
+            },
+            FilterDraft {
+                column: Some("columna_2".into()),
+                operator: Operator::IsNull,
+                value: String::new(),
+                join: Join::Or,
+                enabled: true,
+                operator_confirmed: true,
+            },
+        ];
+        app.qb.focus = true;
+        app.qb.cursor = (0, BuilderStep::Value);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            app.preprocess_input(&mut input);
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let tab = |shift: bool| {
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: if shift {
+                    egui::Modifiers::SHIFT
+                } else {
+                    egui::Modifiers::NONE
+                },
+            }]
+        };
+        run(&ctx, &mut app, vec![]);
+        // Tab from Value of row 0 jumps to Column of the next ENABLED row (2),
+        // skipping the disabled row 1, and opens its menu.
+        run(&ctx, &mut app, tab(false));
+        assert_eq!(app.qb.cursor, (2, BuilderStep::Column));
+        assert!(app
+            .qb
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.row == 2 && p.step == BuilderStep::Column));
+        // Tab on Column commits the highlighted option and moves to Operator.
+        run(&ctx, &mut app, tab(false));
+        assert_eq!(app.qb.cursor, (2, BuilderStep::Operator));
+        assert_eq!(app.tabs[0].builder.filters[2].column.as_deref(), Some("columna_2"));
+        assert!(app
+            .qb
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.row == 2 && p.step == BuilderStep::Operator));
+        // Tab on Operator with a no-value operator commits it and, having no
+        // next filter, stays put WITHOUT adding a row.
+        run(&ctx, &mut app, tab(false));
+        assert_eq!(app.tabs[0].builder.filters[2].operator, Operator::IsNull);
+        assert_eq!(app.qb.cursor, (2, BuilderStep::Operator));
+        assert_eq!(app.tabs[0].builder.filters.len(), 3, "Tab never adds filters");
+        // Shift+Tab walks back in exact reverse order, skipping disabled rows.
+        run(&ctx, &mut app, tab(true));
+        assert_eq!(app.qb.cursor, (2, BuilderStep::Column));
+        run(&ctx, &mut app, tab(true));
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
+        assert!(app.qb.popup.is_none(), "Value has no menu");
+        run(&ctx, &mut app, tab(true));
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Operator));
+        // Tab on the last Value of the last row stays there (no new filter).
+        app.tabs[0].builder.filters = vec![FilterDraft {
+            column: Some("columna_0".into()),
+            operator: Operator::Eq,
+            value: "x".into(),
+            join: Join::And,
+            enabled: true,
+            operator_confirmed: true,
+        }];
+        app.qb.cursor = (0, BuilderStep::Value);
+        app.qb.popup = None;
+        run(&ctx, &mut app, tab(false));
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
+        assert_eq!(app.tabs[0].builder.filters.len(), 1);
     }
 
     #[test]

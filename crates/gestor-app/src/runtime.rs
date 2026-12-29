@@ -482,7 +482,8 @@ impl Active {
 
     fn paint(&mut self, repaint_at: &mut Option<Instant>) {
         let frame_started = Instant::now();
-        let raw_input = self.egui_winit.take_egui_input(&self.window);
+        let mut raw_input = self.egui_winit.take_egui_input(&self.window);
+        self.app.preprocess_input(&mut raw_input);
         let ctx = self.app.ctx.clone();
         let last_cpu_ms = self.last_cpu_ms;
         self.app.window_maximized = self.window.is_maximized();
