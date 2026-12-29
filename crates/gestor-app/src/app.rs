@@ -1052,6 +1052,69 @@ impl App {
                 TreeRow::Db(id, database) => self.toggle_db(id, database),
                 TreeRow::Table(id, database, table) => self.open_table(id, database, table),
             }
+            return;
+        }
+        let left = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+        let right = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+        if (left || right)
+            && let Some(sel) = self.tree_sel.clone()
+        {
+            if left {
+                match sel {
+                    TreeRow::Table(id, database, _) => {
+                        self.tree_sel = Some(TreeRow::Db(id, database));
+                        self.tree_sel_changed = true;
+                    }
+                    TreeRow::Db(id, database) => {
+                        let expanded = self
+                            .trees
+                            .get(&id)
+                            .is_some_and(|t| t.expanded_dbs.contains(&database));
+                        if expanded {
+                            if let Some(tree) = self.trees.get_mut(&id) {
+                                tree.expanded_dbs.remove(&database);
+                            }
+                        } else {
+                            self.tree_sel = Some(TreeRow::Conn(id));
+                            self.tree_sel_changed = true;
+                        }
+                    }
+                    TreeRow::Conn(id) => {
+                        self.expanded_conns.remove(&id);
+                    }
+                }
+            } else {
+                match sel {
+                    TreeRow::Conn(id) => {
+                        let has_children =
+                            matches!(self.conn_state.get(&id), Some(ConnState::Connected))
+                                && self
+                                    .trees
+                                    .get(&id)
+                                    .is_some_and(|t| !t.databases.is_empty());
+                        if has_children && !self.expanded_conns.contains(&id) {
+                            self.expanded_conns.insert(id);
+                        }
+                    }
+                    TreeRow::Db(id, database) => {
+                        let has_tables = self
+                            .trees
+                            .get(&id)
+                            .and_then(|t| t.tables.get(&database))
+                            .is_some_and(|r| r.as_ref().is_ok_and(|tables| !tables.is_empty()));
+                        let expanded = self
+                            .trees
+                            .get(&id)
+                            .is_some_and(|t| t.expanded_dbs.contains(&database));
+                        if has_tables && !expanded {
+                            if let Some(tree) = self.trees.get_mut(&id) {
+                                tree.expanded_dbs.insert(database);
+                            }
+                        }
+                    }
+                    TreeRow::Table(..) => {}
+                }
+            }
         }
     }
 
@@ -1430,6 +1493,7 @@ impl App {
                         self.tree_sel_changed = true;
                     }
                 }
+                ctx.memory_mut(|m| m.surrender_focus(fid));
             } else if needs && tab {
                 let full = suggestion.unwrap();
                 let n = full.chars().count();
@@ -1484,6 +1548,8 @@ impl App {
                     self.tree_sel = Some(TreeRow::Table(*cid, db.clone(), name.clone()));
                     self.tree_sel_changed = true;
                 }
+                // Arrows hand keyboard focus to the selected tree item.
+                ctx.memory_mut(|m| m.surrender_focus(fid));
             }
             return;
         }
@@ -3663,6 +3729,8 @@ fn cell_galley(
 
 /// Header triangle click: sort by that column ascending, or flip the
 /// direction when it is already the sorted column.
+/// Header triangle click: the default is ascending, so the first click
+/// inverts it to descending; further clicks flip the direction.
 fn apply_header_sort(builder: &mut BuilderState, column: &str) {
     if builder.order_column.as_deref() == Some(column) {
         builder.order_dir = match builder.order_dir {
@@ -3671,7 +3739,7 @@ fn apply_header_sort(builder: &mut BuilderState, column: &str) {
         };
     } else {
         builder.order_column = Some(column.to_string());
-        builder.order_dir = SortDir::Asc;
+        builder.order_dir = SortDir::Desc;
     }
 }
 
@@ -4524,7 +4592,7 @@ fn paint_grid_content(
         // column, and on hover for any other header.
         let sorted = sort.filter(|(c, _)| *c == col);
         if sorted.is_some() || header_hover_col == Some(col) {
-            let dir = sorted.map(|(_, d)| d).unwrap_or(SortDir::Desc);
+            let dir = sorted.map(|(_, d)| d).unwrap_or(SortDir::Asc);
             let cx = x + widths[col] - 12.0;
             let cy = header_y + GRID_HEADER_H * 0.5;
             let points = if dir == SortDir::Asc {
@@ -5409,18 +5477,88 @@ mod full_frame_bench {
     }
 
     #[test]
+    fn tree_left_right_selects_parent_collapses_and_expands() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, k: Option<egui::Key>| {
+            let events = k
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            );
+        };
+        use egui::Key::*;
+        run(&ctx, &mut app, None);
+        app.tree_sel = Some(TreeRow::Table(1, "bd_prueba".into(), "tabla_1".into()));
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert_eq!(app.tree_sel, Some(TreeRow::Db(1, "bd_prueba".into())));
+        // Expanded db: second Left collapses it.
+        assert!(app.trees[&1].expanded_dbs.contains("bd_prueba"));
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert!(!app.trees[&1].expanded_dbs.contains("bd_prueba"));
+        assert_eq!(app.tree_sel, Some(TreeRow::Db(1, "bd_prueba".into())));
+        // Collapsed db: Left selects its parent connection.
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert_eq!(app.tree_sel, Some(TreeRow::Conn(1)));
+        // Expanded connection: Left collapses it; Right expands again.
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert!(!app.expanded_conns.contains(&1));
+        run(&ctx, &mut app, Some(ArrowRight));
+        assert!(app.expanded_conns.contains(&1));
+        // Right on a collapsed db expands it when it has tables.
+        app.tree_sel = Some(TreeRow::Db(1, "bd_prueba".into()));
+        run(&ctx, &mut app, Some(ArrowRight));
+        assert!(app.trees[&1].expanded_dbs.contains("bd_prueba"));
+        // Typing while the tree owns the keyboard re-enters the filter input.
+        let mut app2 = make_app_with_tree(ctx.clone(), 3);
+        run(&ctx, &mut app2, None);
+        app2.table_filter = "tabla_1".into();
+        let fid = conn_filter_id();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        run(&ctx, &mut app2, None);
+        run(&ctx, &mut app2, Some(Enter));
+        assert_eq!(selected_table(&app2), Some("tabla_1"));
+        assert_ne!(ctx.memory(|m| m.focused()), Some(fid));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Text("2".into())],
+                ..Default::default()
+            },
+            |ui| app2.ui(ui, None),
+        );
+        assert_eq!(app2.table_filter, "tabla_12");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
     fn header_sort_triangle_cycles_asc_desc_and_switches_column() {
         let mut builder = BuilderState::new();
         apply_header_sort(&mut builder, "columna_1");
         assert_eq!(builder.order_column.as_deref(), Some("columna_1"));
+        assert_eq!(builder.order_dir, SortDir::Desc, "first click inverts the default ASC");
+        apply_header_sort(&mut builder, "columna_1");
         assert_eq!(builder.order_dir, SortDir::Asc);
         apply_header_sort(&mut builder, "columna_1");
         assert_eq!(builder.order_dir, SortDir::Desc);
-        apply_header_sort(&mut builder, "columna_1");
-        assert_eq!(builder.order_dir, SortDir::Asc);
         apply_header_sort(&mut builder, "columna_2");
         assert_eq!(builder.order_column.as_deref(), Some("columna_2"));
-        assert_eq!(builder.order_dir, SortDir::Asc);
+        assert_eq!(builder.order_dir, SortDir::Desc);
     }
 
     #[test]
@@ -5768,7 +5906,11 @@ mod full_frame_bench {
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid), "Tab never leaves the input");
         run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert_eq!(app.table_filter, "ventas_2024", "Enter must not clear the filter");
-        assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(fid),
+            "Enter leaves the filter input"
+        );
     }
 
     #[test]
@@ -5820,6 +5962,11 @@ mod full_frame_bench {
         run(&ctx, &mut app, key(egui::Key::Enter));
         assert_eq!(app.table_filter, "ven", "Enter must not rewrite the filter");
         assert_eq!(selected_table(&app), Some("ventas_2023"));
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(conn_filter_id()),
+            "Enter hands focus to the tree selection"
+        );
         assert!(app.tabs.iter().all(|t| t.table != "ventas_2023"));
         // Second Enter opens the selected table.
         run(&ctx, &mut app, key(egui::Key::Enter));
@@ -5884,12 +6031,15 @@ mod full_frame_bench {
         run(&ctx, &mut app, arrow(egui::Key::ArrowUp));
         assert_eq!(selected_table(&app), Some("ventas_2023"));
         // Exact name match wins as the first pick; Left/Right don't touch it.
+        // Arrows surrender the input focus, so re-focus before searching again.
         app.table_filter = "VENTAS_2024".into();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        run(&ctx, &mut app, vec![]);
         run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
         assert_eq!(selected_table(&app), Some("ventas_2024"));
         run(&ctx, &mut app, arrow(egui::Key::ArrowRight));
         assert_eq!(selected_table(&app), Some("ventas_2024"));
-        assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+        assert_ne!(ctx.memory(|m| m.focused()), Some(fid), "focus left the filter");
     }
 
     #[test]
