@@ -390,9 +390,6 @@ pub struct App {
     filter_requested: HashSet<(u64, String)>,
     /// Keyboard selection inside the filtered tree: (normalized filter text,
     /// conn id, database, table). Stale snapshots simply stop matching.
-    filter_sel: Option<(String, u64, String, String)>,
-    /// Set when arrows moved the selection so the tree scrolls to it once.
-    filter_sel_changed: bool,
     /// Query-builder keyboard focus / dropdown state.
     qb: BuilderUi,
     /// Tab (false) / Shift+Tab (true) decoded before egui sees the event.
@@ -439,8 +436,6 @@ impl App {
             conn_icons,
             table_filter: String::new(),
             filter_requested: HashSet::new(),
-            filter_sel: None,
-            filter_sel_changed: false,
             qb: BuilderUi::new(),
             qb_tab: None,
             tree_sel: None,
@@ -1266,6 +1261,16 @@ impl App {
         }
     }
 
+    /// Selected tree table when it belongs to the current filter's results.
+    fn filter_selected_table(&self, needle: &str) -> Option<(u64, String, String)> {
+        let TreeRow::Table(c, d, n) = self.tree_sel.as_ref()? else {
+            return None;
+        };
+        self.filtered_tables(needle)
+            .into_iter()
+            .find(|x| x.0 == *c && x.1 == *d && x.2 == *n)
+    }
+
     /// Type-to-filter: while no text input is focused (and no dialog is open),
     /// printable keystrokes go straight into the sidebar filter input.
     fn capture_type_to_filter(&mut self, ui: &mut Ui) {
@@ -1274,15 +1279,6 @@ impl App {
         }
         let fid = conn_filter_id();
         let ctx = ui.ctx().clone();
-        let needle_now = self.table_filter.trim().to_lowercase();
-        if needle_now.is_empty()
-            || self
-                .filter_sel
-                .as_ref()
-                .is_some_and(|(t, ..)| *t != needle_now)
-        {
-            self.filter_sel = None;
-        }
         if ctx.memory(|m| m.focused()) == Some(fid) {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.table_filter.clear();
@@ -1294,10 +1290,11 @@ impl App {
             let needle = typed.to_lowercase();
             // Once arrows picked a table, the input is out of "typing" mode:
             // Enter opens that table instead of completing the text.
-            let sel = self
-                .filter_sel
-                .clone()
-                .filter(|(t, ..)| !needle.is_empty() && *t == needle);
+            let sel = if needle.is_empty() {
+                None
+            } else {
+                self.filter_selected_table(&needle)
+            };
             let suggestion = if sel.is_some() {
                 None
             } else {
@@ -1316,14 +1313,8 @@ impl App {
             });
             let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             if enter && !tab {
-                if let Some((_, c, d, n)) = sel {
-                    if self
-                        .filtered_tables(&needle)
-                        .iter()
-                        .any(|x| x.0 == c && x.1 == d && x.2 == n)
-                    {
-                        self.open_table(c, d, n);
-                    }
+                if let Some((c, d, n)) = sel {
+                    self.open_table(c, d, n);
                 } else {
                     // Enter ends the search: select the exact / nearest table,
                     // same first pick the arrows make.
@@ -1343,9 +1334,9 @@ impl App {
                             },
                         };
                         let (cid, db, name) = &list[idx];
-                        self.filter_sel =
-                            Some((needle.clone(), *cid, db.clone(), name.clone()));
-                        self.filter_sel_changed = true;
+                        self.tree_sel =
+                            Some(TreeRow::Table(*cid, db.clone(), name.clone()));
+                        self.tree_sel_changed = true;
                     }
                 }
             } else if needs && tab {
@@ -1366,13 +1357,9 @@ impl App {
                 let needle = self.table_filter.trim().to_lowercase();
                 let list = self.filtered_tables(&needle);
                 if !list.is_empty() {
-                    let cur = self.filter_sel.as_ref().and_then(|(t, c, d, n)| {
-                        if *t == needle {
-                            list.iter()
-                                .position(|x| x.0 == *c && x.1 == *d && x.2 == *n)
-                        } else {
-                            None
-                        }
+                    let cur = self.filter_selected_table(&needle).and_then(|(c, d, n)| {
+                        list.iter()
+                            .position(|x| x.0 == c && x.1 == d && x.2 == n)
                     });
                     let idx = match cur {
                         Some(i) => {
@@ -1403,8 +1390,8 @@ impl App {
                         },
                     };
                     let (cid, db, name) = &list[idx];
-                    self.filter_sel = Some((needle, *cid, db.clone(), name.clone()));
-                    self.filter_sel_changed = true;
+                    self.tree_sel = Some(TreeRow::Table(*cid, db.clone(), name.clone()));
+                    self.tree_sel_changed = true;
                 }
             }
             return;
@@ -1704,7 +1691,6 @@ impl App {
                             let (resp, rect) = conn_row(
                                 ui,
                                 conn,
-                                self.selected == Some(id),
                                 expanded,
                                 &state,
                                 &self.conn_icons,
@@ -1852,15 +1838,6 @@ impl App {
                                                                 && t.table == info.name
                                                         })
                                                         .unwrap_or(false);
-                                                    let selected = filtering
-                                                        && self.filter_sel.as_ref().is_some_and(
-                                                            |(t, c, d, n)| {
-                                                                *t == filter
-                                                                    && *c == id
-                                                                    && *d == **db_name
-                                                                    && *n == info.name
-                                                            },
-                                                        );
                                                     let tree_row = TreeRow::Table(
                                                         id,
                                                         db_name.clone(),
@@ -1869,11 +1846,9 @@ impl App {
                                                     let kb =
                                                         self.tree_sel.as_ref() == Some(&tree_row);
                                                     let (table_resp, _) =
-                                                        table_row(ui, info, active, selected || kb);
+                                                        table_row(ui, info, active, kb);
                                                     tree_rows.push(tree_row.clone());
-                                                    if (selected && self.filter_sel_changed)
-                                                        || (kb && self.tree_sel_changed)
-                                                    {
+                                                    if kb && self.tree_sel_changed {
                                                         table_resp.scroll_to_me(Some(Align::Center));
                                                     }
                                                     if table_resp.clicked() {
@@ -1906,7 +1881,6 @@ impl App {
         if let Some(row) = clicked_row {
             self.tree_sel = Some(row);
         }
-        self.filter_sel_changed = false;
 
         match action {
             None => {}
@@ -2363,7 +2337,6 @@ fn conn_filter_id() -> egui::Id {
 fn conn_row(
     ui: &mut Ui,
     conn: &ConnectionConfig,
-    selected: bool,
     expanded: bool,
     state: &ConnState,
     icons: &ConnIcons,
@@ -2372,7 +2345,7 @@ fn conn_row(
     let p = palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
     let painter = ui.painter();
-    if selected || kb {
+    if kb {
         painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
@@ -4789,8 +4762,6 @@ mod full_frame_bench {
             conn_icons,
             table_filter: String::new(),
             filter_requested: HashSet::new(),
-            filter_sel: None,
-            filter_sel_changed: false,
             qb: BuilderUi::new(),
             qb_tab: None,
             tree_sel: None,
@@ -4822,6 +4793,13 @@ mod full_frame_bench {
             selection: None,
             scroll: Vec2::ZERO,
             builder: BuilderState::new(),
+        }
+    }
+
+    fn selected_table(app: &App) -> Option<&str> {
+        match app.tree_sel.as_ref() {
+            Some(TreeRow::Table(_, _, name)) => Some(name.as_str()),
+            _ => None,
         }
     }
 
@@ -4926,6 +4904,50 @@ mod full_frame_bench {
         assert!(!app.expanded_conns.contains(&1));
         run(&ctx, &mut app, vec![key(egui::Key::Enter)]);
         assert!(app.expanded_conns.contains(&1));
+    }
+
+    #[test]
+    fn filter_and_tree_share_one_selection() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            );
+        };
+        let arrow = |k: egui::Key| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // Filter search picks tabla_1 (Enter), then blur the input and keep
+        // navigating the tree: the same selection moves, no second one appears.
+        app.table_filter = "tabla_1".into();
+        run(&ctx, &mut app, vec![]);
+        let fid = conn_filter_id();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, arrow(egui::Key::Enter));
+        assert_eq!(selected_table(&app), Some("tabla_1"));
+        ctx.memory_mut(|m| m.surrender_focus(fid));
+        app.table_filter.clear();
+        run(&ctx, &mut app, vec![]);
+        // tree_rows: Conn, Db, tabla_0, tabla_1, tabla_2; Down moves on.
+        run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
+        assert_eq!(selected_table(&app), Some("tabla_2"));
+        run(&ctx, &mut app, arrow(egui::Key::ArrowUp));
+        run(&ctx, &mut app, arrow(egui::Key::ArrowUp));
+        assert_eq!(selected_table(&app), Some("tabla_0"));
     }
 
     #[test]
@@ -5121,10 +5143,7 @@ mod full_frame_bench {
         // table (it does NOT autocomplete the text nor open anything).
         run(&ctx, &mut app, key(egui::Key::Enter));
         assert_eq!(app.table_filter, "ven", "Enter must not rewrite the filter");
-        assert_eq!(
-            app.filter_sel.as_ref().map(|s| s.3.as_str()),
-            Some("ventas_2023")
-        );
+        assert_eq!(selected_table(&app), Some("ventas_2023"));
         assert!(app.tabs.iter().all(|t| t.table != "ventas_2023"));
         // Second Enter opens the selected table.
         run(&ctx, &mut app, key(egui::Key::Enter));
@@ -5180,32 +5199,20 @@ mod full_frame_bench {
         // First press: no exact match for "ven" -> nearest prefix match.
         run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
         assert_eq!(
-            app.filter_sel.as_ref().map(|s| (s.1, s.2.as_str(), s.3.as_str())),
-            Some((1, "bd", "ventas_2023"))
+            app.tree_sel,
+            Some(TreeRow::Table(1, "bd".into(), "ventas_2023".into()))
         );
         // Next/previous in tree order.
         run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
-        assert_eq!(
-            app.filter_sel.as_ref().map(|s| s.3.as_str()),
-            Some("ventas_historicas")
-        );
+        assert_eq!(selected_table(&app), Some("ventas_historicas"));
         run(&ctx, &mut app, arrow(egui::Key::ArrowUp));
-        assert_eq!(
-            app.filter_sel.as_ref().map(|s| s.3.as_str()),
-            Some("ventas_2023")
-        );
+        assert_eq!(selected_table(&app), Some("ventas_2023"));
         // Exact name match wins as the first pick; Left/Right don't touch it.
         app.table_filter = "VENTAS_2024".into();
         run(&ctx, &mut app, arrow(egui::Key::ArrowDown));
-        assert_eq!(
-            app.filter_sel.as_ref().map(|s| s.3.as_str()),
-            Some("ventas_2024")
-        );
+        assert_eq!(selected_table(&app), Some("ventas_2024"));
         run(&ctx, &mut app, arrow(egui::Key::ArrowRight));
-        assert_eq!(
-            app.filter_sel.as_ref().map(|s| s.3.as_str()),
-            Some("ventas_2024")
-        );
+        assert_eq!(selected_table(&app), Some("ventas_2024"));
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
     }
 
