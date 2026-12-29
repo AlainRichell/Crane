@@ -27,6 +27,8 @@ const GRID_ROWNUM_W: f32 = 46.0;
 const PREVIEW_LIMIT: u32 = 200;
 const CELL_CACHE_CAP: usize = 8192;
 const WIDTH_SAMPLE_ROWS: usize = 200;
+const MIN_COL_WIDTH: f32 = 36.0;
+const MAX_COL_WIDTH: f32 = 800.0;
 /// Points scrolled per mouse-wheel notch (3 rows, like native grids).
 const WHEEL_SCROLL_STEP: f32 = 3.0 * GRID_ROW_H;
 
@@ -314,6 +316,10 @@ struct GridCache {
     char_w: f32,
     cells: HashMap<(u32, u32), Arc<Galley>>,
     order: VecDeque<(u32, u32)>,
+    /// Column widths chosen by the user (by column name); survive re-queries.
+    custom: HashMap<String, f32>,
+    /// Active header-edge resize: (column, press x, starting width).
+    resize: Option<(usize, f32, f32)>,
 }
 
 impl GridCache {
@@ -325,6 +331,8 @@ impl GridCache {
             char_w: 7.0,
             cells: HashMap::new(),
             order: VecDeque::new(),
+            custom: HashMap::new(),
+            resize: None,
         }
     }
 
@@ -334,6 +342,7 @@ impl GridCache {
         self.header_galleys.clear();
         self.cells.clear();
         self.order.clear();
+        self.resize = None;
     }
 }
 
@@ -351,6 +360,40 @@ struct TableTab {
     /// notches apply in the same frame instead of egui's smoothed glide.
     scroll: Vec2,
     builder: BuilderState,
+    /// True after a click inside the grid: Enter edits here, the tree does not
+    /// steal the key.
+    grid_focus: bool,
+    edit: Option<CellEdit>,
+    /// PK columns when the table can be edited in place, or the read-only
+    /// reason.
+    editable: Result<Vec<String>, String>,
+    pending_update: bool,
+}
+
+/// In-place cell editor bound to one grid cell.
+struct CellEdit {
+    row: usize,
+    col: usize,
+    buffer: String,
+    was_null: bool,
+    original: String,
+}
+
+/// One cell change produced by the editor, dispatched by `tab_body`.
+struct CellUpdate {
+    row: usize,
+    col: usize,
+    column: String,
+    pk: Vec<(String, Option<String>)>,
+    value: Option<String>,
+}
+
+/// What a grid pass asks the app to do after painting.
+#[derive(Default)]
+struct GridOutcome {
+    message: Option<String>,
+    apply_query: bool,
+    cell_update: Option<CellUpdate>,
 }
 
 pub struct App {
@@ -535,9 +578,13 @@ impl App {
                                 table.elapsed_ms
                             );
                             tab.data = Some(table.data);
+                            tab.editable = table.editable;
                             tab.grid.reset();
                             tab.selection = None;
                             tab.scroll = Vec2::ZERO;
+                            tab.edit = None;
+                            tab.pending_update = false;
+                            tab.grid_focus = false;
                             tab.state = TabState::Ready;
                             self.status = summary;
                         }
@@ -549,6 +596,29 @@ impl App {
                                 self.status = format!("Error al abrir «{}»: {message}", tab.table);
                                 tab.state = TabState::Error(message);
                             }
+                        }
+                    }
+                }
+            }
+            db::EventKind::CellUpdated {
+                tab_id,
+                row,
+                col,
+                value,
+                result,
+            } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.pending_update = false;
+                    match result {
+                        Ok(()) => {
+                            if let Some(data) = tab.data.as_mut() {
+                                data.set_cell(row, col, value.as_deref());
+                            }
+                            tab.grid.cells.remove(&(row as u32, col as u32));
+                            self.status = "Celda actualizada.".to_string();
+                        }
+                        Err(message) => {
+                            self.status = format!("No se pudo actualizar la celda: {message}");
                         }
                     }
                 }
@@ -718,6 +788,10 @@ impl App {
             grid: GridCache::new(),
             selection: None,
             scroll: Vec2::ZERO,
+            grid_focus: false,
+            edit: None,
+            editable: Err("Cargando…".into()),
+            pending_update: false,
             builder: BuilderState::new(),
         });
         self.active_tab = Some(tab_id);
@@ -918,6 +992,9 @@ impl App {
     /// like clicking the row (toggle connection/db, open table).
     fn capture_tree_keys(&mut self, ui: &mut Ui) {
         if self.dialog.is_some() || self.connect_dialog.is_some() || self.qb.focus {
+            return;
+        }
+        if self.grid_focused() {
             return;
         }
         let ctx = ui.ctx().clone();
@@ -1261,6 +1338,20 @@ impl App {
         }
     }
 
+    fn grid_focused(&self) -> bool {
+        self.active_tab
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.grid_focus)
+    }
+
+    fn clear_grid_focus(&mut self) {
+        if let Some(active) = self.active_tab
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active)
+        {
+            tab.grid_focus = false;
+        }
+    }
+
     /// Selected tree table when it belongs to the current filter's results.
     fn filter_selected_table(&self, needle: &str) -> Option<(u64, String, String)> {
         let TreeRow::Table(c, d, n) = self.tree_sel.as_ref()? else {
@@ -1425,6 +1516,7 @@ impl App {
         if !typed.is_empty() {
             self.table_filter.push_str(&typed);
             self.tree_sel = None;
+            self.clear_grid_focus();
             ctx.memory_mut(|m| m.request_focus(fid));
         }
     }
@@ -1880,6 +1972,7 @@ impl App {
         self.tree_sel_changed = false;
         if let Some(row) = clicked_row {
             self.tree_sel = Some(row);
+            self.clear_grid_focus();
         }
 
         match action {
@@ -2145,8 +2238,30 @@ impl App {
                 centered_message(ui, "No se pudo abrir la tabla", Some(&detail));
             }
             TabState::Ready => {
-                if let Some(status) = paint_grid(ui, tab) {
+                let outcome = paint_grid(ui, tab);
+                let tab_id = tab.id;
+                let conn_id = tab.conn_id;
+                if let Some(status) = outcome.message {
                     self.status = status;
+                }
+                if let Some(update) = outcome.cell_update {
+                    let session = self.sessions.get(&conn_id).copied().unwrap_or(0);
+                    if let Some(tx) = self.workers.get(&conn_id) {
+                        let _ = tx.send(db::Command::UpdateCell {
+                            session,
+                            tab_id,
+                            row: update.row,
+                            col: update.col,
+                            database: tab.database.clone(),
+                            table: tab.table.clone(),
+                            column: update.column,
+                            pk: update.pk,
+                            value: update.value,
+                        });
+                    } else {
+                        tab.pending_update = false;
+                        self.status = "La conexión no está activa.".into();
+                    }
                 }
                 if tab.pending {
                     let p = palette();
@@ -2158,6 +2273,9 @@ impl App {
                         font(11.0),
                         p.muted,
                     );
+                }
+                if outcome.apply_query {
+                    self.apply_query(tab_id);
                 }
             }
         }
@@ -3438,7 +3556,6 @@ fn col_index_at(col_offsets: &[f32], x: f32) -> Option<usize> {
 }
 
 fn prepare_grid_layout(ui: &Ui, data: &DataSet, cache: &mut GridCache) {
-    let p = palette();
     let header_font = bold_font(11.5);
     let char_w = mono_char_width(ui);
     let sample_rows = data.row_count().min(WIDTH_SAMPLE_ROWS);
@@ -3457,17 +3574,12 @@ fn prepare_grid_layout(ui: &Ui, data: &DataSet, cache: &mut GridCache) {
             }
         }
         let header_w = text_width(ui, column.name(), header_font.clone());
-        let width = (header_w.max(max_chars as f32 * char_w) + 18.0).clamp(84.0, 360.0);
+        let auto = (header_w.max(max_chars as f32 * char_w) + 18.0).clamp(84.0, 360.0);
+        let width = cache.custom.get(column.name()).copied().unwrap_or(auto);
         widths.push(width);
         offsets.push(x);
         x += width;
-
-        let mut job = LayoutJob::simple_singleline(column.name().to_owned(), header_font.clone(), p.text);
-        job.wrap.max_width = (width - 12.0).max(8.0);
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('…');
-        header_galleys.push(ui.painter().layout_job(job));
+        header_galleys.push(layout_header_galley(ui.painter(), column.name(), width));
     }
     offsets.push(x);
     cache.widths = widths;
@@ -3476,6 +3588,17 @@ fn prepare_grid_layout(ui: &Ui, data: &DataSet, cache: &mut GridCache) {
     cache.char_w = char_w;
     cache.cells.clear();
     cache.order.clear();
+}
+
+/// Header galley clipped to the column width (used on layout and resize).
+fn layout_header_galley(painter: &Painter, name: &str, width: f32) -> Arc<Galley> {
+    let p = palette();
+    let mut job = LayoutJob::simple_singleline(name.to_owned(), bold_font(11.5), p.text);
+    job.wrap.max_width = (width - 12.0).max(8.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
 }
 
 /// Fits `text` into `max_chars`, ending with `…` when it was cut. Only the
@@ -3538,23 +3661,192 @@ fn cell_galley(
     galley
 }
 
-/// Paints the grid for the active tab. Returns a status message when the
-/// selection changed.
-fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
+/// Header triangle click: sort by that column ascending, or flip the
+/// direction when it is already the sorted column.
+fn apply_header_sort(builder: &mut BuilderState, column: &str) {
+    if builder.order_column.as_deref() == Some(column) {
+        builder.order_dir = match builder.order_dir {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        };
+    } else {
+        builder.order_column = Some(column.to_string());
+        builder.order_dir = SortDir::Asc;
+    }
+}
+
+/// Starts in-place editing of a cell, or reports why it is read-only.
+fn begin_cell_edit(
+    data: &DataSet,
+    row: usize,
+    col: usize,
+    editable: &Result<Vec<String>, String>,
+    pending_update: bool,
+    edit: &mut Option<CellEdit>,
+    outcome: &mut GridOutcome,
+) {
+    if pending_update {
+        return;
+    }
+    if let Err(reason) = editable {
+        outcome.message = Some(format!("Edición deshabilitada: {reason}"));
+        return;
+    }
+    if row >= data.row_count() || col >= data.columns().len() {
+        return;
+    }
+    let (original, was_null) = match data.cell(row, col) {
+        CellRef::Null => (String::new(), true),
+        CellRef::Data(bytes) => (String::from_utf8_lossy(bytes).into_owned(), false),
+    };
+    *edit = Some(CellEdit {
+        row,
+        col,
+        buffer: original.clone(),
+        was_null,
+        original,
+    });
+}
+
+/// Turns the editor contents into an UPDATE request, validating the value.
+fn commit_cell_edit(
+    current: &CellEdit,
+    data: &DataSet,
+    editable: &Result<Vec<String>, String>,
+    edit_id: egui::Id,
+    ui: &Ui,
+) -> Result<Option<CellUpdate>, String> {
+    let column = data
+        .columns()
+        .get(current.col)
+        .ok_or_else(|| "Columna inválida.".to_string())?;
+    if (current.was_null && current.buffer.is_empty())
+        || (!current.was_null && current.buffer == current.original)
+    {
+        ui.memory_mut(|m| m.surrender_focus(edit_id));
+        return Ok(None);
+    }
+    if column.is_numeric()
+        && !current.buffer.is_empty()
+        && current.buffer.trim().parse::<f64>().is_err()
+    {
+        return Err(format!(
+            "Valor numérico no válido para «{}».",
+            column.name()
+        ));
+    }
+    let pk_cols = editable
+        .as_ref()
+        .map_err(|reason| format!("Edición deshabilitada: {reason}"))?;
+    let mut pk = Vec::with_capacity(pk_cols.len());
+    for name in pk_cols {
+        let pk_col = data
+            .columns()
+            .iter()
+            .position(|c| c.name() == name)
+            .ok_or_else(|| format!("No se encontró la columna PK «{name}» en el resultado."))?;
+        let value = match data.cell(current.row, pk_col) {
+            CellRef::Null => None,
+            CellRef::Data(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        };
+        if value.is_none() {
+            return Err(format!(
+                "La columna PK «{name}» es NULL en esta fila; no se puede actualizar."
+            ));
+        }
+        pk.push((name.clone(), value));
+    }
+    ui.memory_mut(|m| m.surrender_focus(edit_id));
+    let null = current.was_null && current.buffer.is_empty();
+    let value = if null {
+        None
+    } else {
+        Some(current.buffer.clone())
+    };
+    Ok(Some(CellUpdate {
+        row: current.row,
+        col: current.col,
+        column: column.name().to_string(),
+        pk,
+        value,
+    }))
+}
+
+/// Paints the grid for the active tab and reports messages/actions for it.
+fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     let TableTab {
         id,
         data,
         grid,
         selection,
         scroll,
+        builder,
+        grid_focus,
+        edit,
+        editable,
+        pending_update,
+        pending,
         ..
     } = tab;
     let id = *id;
+    let mut outcome = GridOutcome::default();
     let Some(data) = data.as_ref() else {
-        return None;
+        return outcome;
     };
     if grid.widths.len() != data.columns().len() {
         prepare_grid_layout(ui, data, grid);
+    }
+    let sort = builder
+        .order_column
+        .as_ref()
+        .and_then(|name| data.columns().iter().position(|c| c.name() == name))
+        .map(|col| (col, builder.order_dir));
+    let edit_id = egui::Id::new(("grid-edit", id));
+    if edit.is_none() && ui.ctx().memory(|m| m.focused()) == Some(edit_id) {
+        ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
+    }
+    // Editing keys handled before the widgets: Esc cancels, Enter commits.
+    if edit.is_some() {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            *edit = None;
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            if let Some(current) = edit.take() {
+                match commit_cell_edit(&current, data, editable, edit_id, ui) {
+                    Ok(None) => {}
+                    Ok(Some(update)) => {
+                        *pending_update = true;
+                        outcome.cell_update = Some(update);
+                    }
+                    Err(message) => {
+                        *edit = Some(current);
+                        outcome.message = Some(message);
+                    }
+                }
+            }
+        }
+    } else if *grid_focus
+        && !*pending
+        && !*pending_update
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+    {
+        if let Some(Selection::Cells {
+            focus_row,
+            focus_col,
+            ..
+        }) = *selection
+        {
+            begin_cell_edit(
+                data,
+                focus_row,
+                focus_col,
+                editable,
+                *pending_update,
+                edit,
+                &mut outcome,
+            );
+        }
     }
 
     let row_count = data.row_count();
@@ -3619,6 +3911,113 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
             let origin = content.min;
             let clip = ui.clip_rect();
 
+            // Header interactions: drag the right edge to resize a column,
+            // click its triangle to sort. Only the triangle of a header sorts.
+            let ppp = ui.pixels_per_point();
+            let header_strip = Rect::from_min_max(
+                Pos2::new(clip.left(), clip.top()),
+                Pos2::new(clip.right(), clip.top() + GRID_HEADER_H),
+            );
+            let pointer = ui.input(|i| i.pointer.latest_pos());
+            let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            let pinned_right_h = pinned_gutter_edges(clip.left(), ppp).1;
+            if let Some((col, start_x, start_w)) = grid.resize {
+                if primary_down {
+                    if let Some(pos) = pointer {
+                        let new_w = (start_w + (pos.x - start_x)).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                        if col < grid.widths.len() && (new_w - grid.widths[col]).abs() > 0.01 {
+                            grid.widths[col] = new_w;
+                            let mut x = grid.col_offsets[col];
+                            for i in col..grid.widths.len() {
+                                grid.col_offsets[i] = x;
+                                x += grid.widths[i];
+                            }
+                            grid.col_offsets[grid.widths.len()] = x;
+                            if let Some(name) = data.columns().get(col).map(|c| c.name().to_string()) {
+                                grid.custom.insert(name, new_w);
+                            }
+                            if let Some(galley) = grid.header_galleys.get_mut(col) {
+                                *galley = layout_header_galley(
+                                    ui.painter(),
+                                    data.columns()[col].name(),
+                                    new_w,
+                                );
+                            }
+                            grid.cells.clear();
+                            grid.order.clear();
+                        }
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                } else {
+                    grid.resize = None;
+                }
+            }
+            let (h_first, h_last) = visible_columns(&grid.col_offsets, viewport);
+            if let Some(pos) = pointer {
+                if grid.resize.is_none() && header_strip.contains(pos) && pos.x >= pinned_right_h {
+                    let mut hit_grip: Option<usize> = None;
+                    let mut hit_sort: Option<usize> = None;
+                    for col in h_first..h_last {
+                        let right =
+                            origin.x + GRID_ROWNUM_W + grid.col_offsets[col] + grid.widths[col];
+                        if (pos.x - right).abs() <= 3.5 {
+                            hit_grip = Some(col);
+                            break;
+                        }
+                        if pos.x >= right - 20.0 && pos.x <= right - 4.0 {
+                            hit_sort = Some(col);
+                        }
+                    }
+                    if hit_grip.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    } else if hit_sort.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if primary_pressed {
+                        if let Some(col) = hit_grip {
+                            if col < grid.widths.len() {
+                                grid.resize = Some((col, pos.x, grid.widths[col]));
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            }
+                        } else if let Some(col) = hit_sort {
+                            if !*pending && !*pending_update {
+                                if let Some(name) =
+                                    data.columns().get(col).map(|c| c.name().to_string())
+                                {
+                                    apply_header_sort(builder, &name);
+                                    if edit.is_some() {
+                                        *edit = None;
+                                        ui.memory_mut(|m| m.surrender_focus(edit_id));
+                                    }
+                                    outcome.apply_query = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Clicking outside the cell editor cancels the edit.
+            if edit.is_some() && primary_pressed {
+                if let Some(pos) = pointer {
+                    let inside = edit.as_ref().is_some_and(|current| {
+                        current.col < grid.widths.len() && {
+                            let x = origin.x + GRID_ROWNUM_W + grid.col_offsets[current.col];
+                            let y = origin.y + GRID_HEADER_H + current.row as f32 * GRID_ROW_H;
+                            Rect::from_min_size(
+                                Pos2::new(x, y),
+                                Vec2::new(grid.widths[current.col], GRID_ROW_H),
+                            )
+                            .contains(pos)
+                        }
+                    });
+                    if !inside {
+                        *edit = None;
+                        ui.memory_mut(|m| m.surrender_focus(edit_id));
+                    }
+                }
+            }
+
             if row_count > 0 {
                 let response = ui.interact(clip, interact_id, Sense::click_and_drag());
                 let (pinned_x, pinned_right) =
@@ -3660,6 +4059,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                             let shift = ui.input(|i| i.modifiers.shift);
                             *selection = clicked_selection(*selection, shift, hit(pos));
                             selection_changed = true;
+                            *grid_focus = true;
                         }
                     } else if let (Some(pos), Some(current)) =
                         (ui.input(|i| i.pointer.latest_pos()), *selection)
@@ -3696,6 +4096,30 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                         let shift = ui.input(|i| i.modifiers.shift);
                         *selection = clicked_selection(*selection, shift, hit(pos));
                         selection_changed = true;
+                        *grid_focus = true;
+                    }
+                }
+                if response.double_clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        if let Some(Selection::Cells {
+                            focus_row,
+                            focus_col,
+                            ..
+                        }) = hit(pos)
+                        {
+                            *grid_focus = true;
+                            if !*pending {
+                                begin_cell_edit(
+                                    data,
+                                    focus_row,
+                                    focus_col,
+                                    editable,
+                                    *pending_update,
+                                    edit,
+                                    &mut outcome,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3709,15 +4133,43 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> Option<String> {
                 *selection,
                 table_w,
                 total_w,
+                sort,
             );
+            if let Some(current) = edit.as_mut() {
+                if current.col < grid.widths.len() && current.row < data.row_count() {
+                    let x = origin.x + GRID_ROWNUM_W + grid.col_offsets[current.col];
+                    let y = origin.y + GRID_HEADER_H + current.row as f32 * GRID_ROW_H;
+                    let rect = Rect::from_min_size(
+                        Pos2::new(x, y),
+                        Vec2::new(grid.widths[current.col].max(48.0), GRID_ROW_H),
+                    );
+                    if rect.intersects(clip) && y >= clip.top() + GRID_HEADER_H {
+                        let resp = ui.put(
+                            rect,
+                            egui::TextEdit::singleline(&mut current.buffer)
+                                .id(edit_id)
+                                .font(mono(12.0))
+                                .vertical_align(egui::Align::Center)
+                                .frame(
+                                    egui::Frame::NONE
+                                        .fill(Color32::WHITE)
+                                        .stroke(Stroke::new(1.5, palette().accent))
+                                        .inner_margin(egui::Margin::symmetric(4, 2)),
+                                ),
+                        );
+                        if ui.ctx().memory(|m| m.focused()) != Some(edit_id) {
+                            resp.request_focus();
+                        }
+                    }
+                }
+            }
         });
     *scroll = out.state.clamped_offset();
 
-    if selection_changed {
-        selection_message(*selection, data.columns())
-    } else {
-        None
+    if selection_changed && outcome.message.is_none() {
+        outcome.message = selection_message(*selection, data.columns());
     }
+    outcome
 }
 
 /// Mouse-wheel delta in content space (positive = content moves down/right), read
@@ -3827,6 +4279,7 @@ fn paint_grid_content(
     selection: Option<Selection>,
     table_w: f32,
     total_w: f32,
+    sort: Option<(usize, SortDir)>,
 ) {
     let p = palette();
     let GridCache {
@@ -3836,6 +4289,7 @@ fn paint_grid_content(
         char_w,
         cells,
         order,
+        ..
     } = grid;
     let widths: &[f32] = widths.as_slice();
     let col_offsets: &[f32] = col_offsets.as_slice();
@@ -4046,6 +4500,15 @@ fn paint_grid_content(
         Pos2::new(pinned_right, header_top),
         Pos2::new(clip.right(), header_bottom),
     ));
+    let header_hover_col = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|pos| {
+            pos.y >= header_top
+                && pos.y <= header_bottom
+                && pos.x >= pinned_right
+                && pos.x <= clip.right()
+        })
+        .and_then(|pos| col_index_at(col_offsets, pos.x - origin.x - GRID_ROWNUM_W));
     for col in first_col..last_col {
         let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
         if let Some(galley) = header_galleys.get(col) {
@@ -4057,6 +4520,32 @@ fn paint_grid_content(
             header_top..=header_bottom,
             Stroke::new(1.0, p.border),
         );
+        // Sort triangle at the right edge: always visible on the sorted
+        // column, and on hover for any other header.
+        let sorted = sort.filter(|(c, _)| *c == col);
+        if sorted.is_some() || header_hover_col == Some(col) {
+            let dir = sorted.map(|(_, d)| d).unwrap_or(SortDir::Desc);
+            let cx = x + widths[col] - 12.0;
+            let cy = header_y + GRID_HEADER_H * 0.5;
+            let points = if dir == SortDir::Asc {
+                vec![
+                    Pos2::new(cx, cy - 3.0),
+                    Pos2::new(cx - 4.5, cy + 3.0),
+                    Pos2::new(cx + 4.5, cy + 3.0),
+                ]
+            } else {
+                vec![
+                    Pos2::new(cx, cy + 3.0),
+                    Pos2::new(cx - 4.5, cy - 3.0),
+                    Pos2::new(cx + 4.5, cy - 3.0),
+                ]
+            };
+            header_data.add(egui::Shape::convex_polygon(
+                points,
+                Color32::BLACK,
+                Stroke::NONE,
+            ));
+        }
     }
     // The empty row-number header cell has no right nor bottom border; the header's
     // bottom rule starts at the first data column, one point left so its first pixel
@@ -4215,6 +4704,7 @@ mod million_row_bench {
                             selection,
                             table_w,
                             total_w,
+                            None,
                         );
                     });
                 });
@@ -4256,6 +4746,10 @@ mod pinned_gutter_tests {
             grid: GridCache::new(),
             selection: None,
             scroll: Vec2::ZERO,
+            grid_focus: false,
+            edit: None,
+            editable: Err("Cargando…".into()),
+            pending_update: false,
             builder: BuilderState::new(),
         }
     }
@@ -4679,6 +5173,10 @@ mod tab_strip_gap_test {
             grid: GridCache::new(),
             selection: None,
             scroll: Vec2::ZERO,
+            grid_focus: false,
+            edit: None,
+            editable: Err("Cargando…".into()),
+            pending_update: false,
             builder: BuilderState::new(),
         };
         let input = egui::RawInput {
@@ -4792,6 +5290,10 @@ mod full_frame_bench {
             grid: GridCache::new(),
             selection: None,
             scroll: Vec2::ZERO,
+            grid_focus: false,
+            edit: None,
+            editable: Err("Cargando…".into()),
+            pending_update: false,
             builder: BuilderState::new(),
         }
     }
@@ -4904,6 +5406,180 @@ mod full_frame_bench {
         assert!(!app.expanded_conns.contains(&1));
         run(&ctx, &mut app, vec![key(egui::Key::Enter)]);
         assert!(app.expanded_conns.contains(&1));
+    }
+
+    #[test]
+    fn header_sort_triangle_cycles_asc_desc_and_switches_column() {
+        let mut builder = BuilderState::new();
+        apply_header_sort(&mut builder, "columna_1");
+        assert_eq!(builder.order_column.as_deref(), Some("columna_1"));
+        assert_eq!(builder.order_dir, SortDir::Asc);
+        apply_header_sort(&mut builder, "columna_1");
+        assert_eq!(builder.order_dir, SortDir::Desc);
+        apply_header_sort(&mut builder, "columna_1");
+        assert_eq!(builder.order_dir, SortDir::Asc);
+        apply_header_sort(&mut builder, "columna_2");
+        assert_eq!(builder.order_column.as_deref(), Some("columna_2"));
+        assert_eq!(builder.order_dir, SortDir::Asc);
+    }
+
+    #[test]
+    fn custom_column_width_is_kept_across_layout_and_requery() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 3));
+        app.tabs[0].grid.custom.insert("columna_1".into(), 210.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, None),
+        );
+        assert_eq!(app.tabs[0].grid.widths[1], 210.0);
+        assert_eq!(
+            app.tabs[0].grid.col_offsets[2] - app.tabs[0].grid.col_offsets[1],
+            210.0
+        );
+        // A re-query resets the layout but keeps the user's width.
+        app.tabs[0].grid.reset();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, None),
+        );
+        assert_eq!(app.tabs[0].grid.widths[1], 210.0);
+    }
+
+    #[test]
+    fn cell_edit_enter_commits_with_pk_update_escape_cancels() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 3));
+        app.tabs[0].editable = Ok(vec!["columna_0".into()]);
+        app.tabs[0].selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 1,
+            focus_row: 0,
+            focus_col: 1,
+        });
+        app.tabs[0].grid_focus = true;
+        let (tx, rx) = channel();
+        app.workers.insert(1, tx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            app.preprocess_input(&mut input);
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let enter = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, enter());
+        let edit = app.tabs[0].edit.as_ref().expect("Enter starts editing");
+        assert_eq!(edit.row, 0);
+        assert_eq!(edit.col, 1);
+        assert_eq!(edit.buffer, "valor 0-1 con texto");
+        // Invalid numeric value keeps the editor open with a message.
+        app.tabs[0].selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 0,
+            focus_col: 0,
+        });
+        app.tabs[0].edit = None;
+        run(&ctx, &mut app, enter());
+        app.tabs[0].edit.as_mut().unwrap().buffer = "no-numero".into();
+        run(&ctx, &mut app, enter());
+        assert!(app.tabs[0].edit.is_some());
+        assert!(app.status.contains("Valor numérico no válido"));
+        assert!(rx.try_recv().is_err());
+        // Valid edit: Enter commits and dispatches the UPDATE command.
+        app.tabs[0].edit = None;
+        run(&ctx, &mut app, enter());
+        app.tabs[0].edit.as_mut().unwrap().buffer = "42".into();
+        run(&ctx, &mut app, enter());
+        assert!(app.tabs[0].edit.is_none());
+        assert!(app.tabs[0].pending_update);
+        match rx.try_recv() {
+            Ok(db::Command::UpdateCell {
+                row,
+                col,
+                column,
+                pk,
+                value,
+                database,
+                table,
+                ..
+            }) => {
+                assert_eq!((row, col), (0, 0));
+                assert_eq!(column, "columna_0");
+                assert_eq!(value.as_deref(), Some("42"));
+                assert_eq!(
+                    pk,
+                    vec![("columna_0".to_string(), Some("valor 0-0 con texto".to_string()))]
+                );
+                assert_eq!((database.as_str(), table.as_str()), ("db", "t"));
+            }
+            _ => panic!("expected UpdateCell command"),
+        }
+        // Success event patches the local cell and clears pending_update.
+        app.handle_event(db::Event {
+            conn_id: 1,
+            session: 0,
+            kind: db::EventKind::CellUpdated {
+                tab_id: 1,
+                row: 0,
+                col: 0,
+                value: Some("42".into()),
+                result: Ok(()),
+            },
+        });
+        assert!(!app.tabs[0].pending_update);
+        assert_eq!(
+            app.tabs[0].data.as_ref().unwrap().cell(0, 0),
+            CellRef::Data(b"42")
+        );
+        // Escape cancels without sending anything.
+        app.tabs[0].selection = Some(Selection::Cells {
+            anchor_row: 1,
+            anchor_col: 2,
+            focus_row: 1,
+            focus_col: 2,
+        });
+        run(&ctx, &mut app, enter());
+        assert!(app.tabs[0].edit.is_some());
+        app.tabs[0].edit.as_mut().unwrap().buffer = "x".into();
+        run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.tabs[0].edit.is_none());
+        assert!(rx.try_recv().is_err());
+        // Read-only table: Enter explains why it cannot edit.
+        app.tabs[0].editable = Err("es una vista: solo lectura".into());
+        run(&ctx, &mut app, enter());
+        assert!(app.tabs[0].edit.is_none());
+        assert!(app.status.contains("Edición deshabilitada"));
     }
 
     #[test]

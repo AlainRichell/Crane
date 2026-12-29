@@ -22,6 +22,9 @@ pub struct TableInfo {
 pub struct TableData {
     pub data: DataSet,
     pub elapsed_ms: u64,
+    /// Primary key columns when the table can be updated in place, or the
+    /// read-only reason (view / no PK / metadata error).
+    pub editable: Result<Vec<String>, String>,
 }
 
 pub enum Command {
@@ -39,6 +42,17 @@ pub enum Command {
         tab_id: u64,
         spec: QuerySpec,
     },
+    UpdateCell {
+        session: u64,
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        database: String,
+        table: String,
+        column: String,
+        pk: Vec<(String, Option<String>)>,
+        value: Option<String>,
+    },
 }
 
 pub struct Event {
@@ -53,6 +67,13 @@ pub enum EventKind {
     Tables { database: String, tables: Vec<TableInfo> },
     TablesFailed { database: String, message: String },
     TableData { tab_id: u64, result: Result<TableData, String> },
+    CellUpdated {
+        tab_id: u64,
+        row: usize,
+        col: usize,
+        value: Option<String>,
+        result: Result<(), String>,
+    },
 }
 
 /// The engine selector decides the driver; only MySQL/MariaDB is wired so far.
@@ -82,7 +103,8 @@ fn worker(conn_id: u64, rx: Receiver<Command>, events: Sender<Event>, ctx: egui:
         let session = match &cmd {
             Command::Connect { session, .. }
             | Command::LoadTables { session, .. }
-            | Command::LoadTable { session, .. } => *session,
+            | Command::LoadTable { session, .. }
+            | Command::UpdateCell { session, .. } => *session,
         };
         let kind = match cmd {
             Command::Connect {
@@ -116,6 +138,31 @@ fn worker(conn_id: u64, rx: Receiver<Command>, events: Sender<Event>, ctx: egui:
                     None => Err("Sin conexión activa.".into()),
                 };
                 EventKind::TableData { tab_id, result }
+            }
+            Command::UpdateCell {
+                tab_id,
+                row,
+                col,
+                database,
+                table,
+                column,
+                pk,
+                value,
+                ..
+            } => {
+                let result = match conn.as_mut() {
+                    Some(c) => {
+                        update_cell(c, &database, &table, &column, &pk, value.as_deref())
+                    }
+                    None => Err("Sin conexión activa.".into()),
+                };
+                EventKind::CellUpdated {
+                    tab_id,
+                    row,
+                    col,
+                    value,
+                    result,
+                }
             }
         };
         let _ = events.send(Event {
@@ -167,8 +214,83 @@ fn list_tables(conn: &mut Conn, database: &str) -> Result<Vec<TableInfo>, String
 
 /// Streams the result straight into a columnar `DataSet`; values are copied
 /// once and no per-cell `String` is kept.
+fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn table_edit_mode(conn: &mut Conn, database: &str, table: &str) -> Result<Vec<String>, String> {
+    let kind: Option<String> = conn
+        .exec_first(
+            "SELECT TABLE_TYPE FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (database, table),
+        )
+        .map_err(|e| e.to_string())?;
+    if matches!(kind.as_deref(), Some("VIEW") | Some("SYSTEM VIEW")) {
+        return Err("es una vista: solo lectura".into());
+    }
+    let pk: Vec<String> = conn
+        .exec(
+            "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' \
+             ORDER BY ORDINAL_POSITION",
+            (database, table),
+        )
+        .map_err(|e| e.to_string())?;
+    if pk.is_empty() {
+        return Err("la tabla no tiene clave primaria (PK): solo lectura".into());
+    }
+    Ok(pk)
+}
+
+fn value_param(value: Option<&str>) -> Value {
+    match value {
+        Some(text) => Value::Bytes(text.as_bytes().to_vec()),
+        None => Value::NULL,
+    }
+}
+
+fn update_cell(
+    conn: &mut Conn,
+    database: &str,
+    table: &str,
+    column: &str,
+    pk: &[(String, Option<String>)],
+    value: Option<&str>,
+) -> Result<(), String> {
+    if pk.is_empty() {
+        return Err("La tabla no tiene clave primaria (PK).".into());
+    }
+    let condition = pk
+        .iter()
+        .map(|(name, _)| format!("{} = ?", quote_ident(name)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let sql = format!(
+        "UPDATE {}.{} SET {} = ? WHERE {} LIMIT 1",
+        quote_ident(database),
+        quote_ident(table),
+        quote_ident(column),
+        condition
+    );
+    let mut params: Vec<Value> = Vec::with_capacity(pk.len() + 1);
+    params.push(value_param(value));
+    for (_, original) in pk {
+        params.push(value_param(original.as_deref()));
+    }
+    conn.exec_drop(sql.as_str(), Params::Positional(params))
+        .map_err(|e| e.to_string())?;
+    if conn.affected_rows() == 0 {
+        return Err("la fila ya no coincide (0 filas actualizadas)".into());
+    }
+    Ok(())
+}
+
 fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
     let started = Instant::now();
+    // Read-only detection is advisory: a metadata failure never blocks the
+    // table from opening, it only disables in-place editing.
+    let editable = table_edit_mode(conn, &spec.database, &spec.table);
     let built = build_query(spec);
     let params = Params::Positional(built.params.iter().cloned().map(Value::from).collect());
     let mut result = conn
@@ -198,6 +320,7 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
     Ok(TableData {
         data: builder.finish(),
         elapsed_ms: started.elapsed().as_millis() as u64,
+        editable,
     })
 }
 

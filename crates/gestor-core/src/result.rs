@@ -44,6 +44,40 @@ impl ColumnData {
         let end = self.offsets[row + 1] as usize;
         CellRef::Data(&self.bytes[start..end])
     }
+
+    /// Replaces one cell, rebuilding this column's arena (O(rows) for this
+    /// column only; used right after a successful UPDATE).
+    fn set_cell(&mut self, row: usize, value: Option<&str>) {
+        let rows = self.row_count();
+        if row >= rows {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(self.bytes.len() + value.map_or(0, str::len));
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0);
+        let mut nulls = vec![0u64; rows.div_ceil(64)];
+        for r in 0..rows {
+            let (data, is_null): (&[u8], bool) = if r == row {
+                match value {
+                    Some(text) => (text.as_bytes(), false),
+                    None => (&[], true),
+                }
+            } else {
+                match self.cell(r) {
+                    CellRef::Null => (&[], true),
+                    CellRef::Data(data) => (data, false),
+                }
+            };
+            bytes.extend_from_slice(data);
+            offsets.push(bytes.len() as u32);
+            if is_null {
+                nulls[r / 64] |= 1u64 << (r % 64);
+            }
+        }
+        self.bytes = bytes;
+        self.offsets = offsets;
+        self.nulls = nulls;
+    }
 }
 
 pub struct DataSet {
@@ -65,6 +99,19 @@ impl DataSet {
             Some(column) => column.cell(row),
             None => CellRef::Null,
         }
+    }
+
+    /// Replaces one cell's text (`None` = SQL NULL). Returns false when the
+    /// coordinates are out of range.
+    pub fn set_cell(&mut self, row: usize, col: usize, value: Option<&str>) -> bool {
+        let Some(column) = self.columns.get_mut(col) else {
+            return false;
+        };
+        if row >= self.row_count {
+            return false;
+        }
+        column.set_cell(row, value);
+        true
     }
 }
 
@@ -167,6 +214,31 @@ mod tests {
         // Out-of-range reads behave as NULL instead of panicking.
         assert_eq!(data.cell(99, 0), CellRef::Null);
         assert_eq!(data.cell(0, 99), CellRef::Null);
+    }
+
+    #[test]
+    fn set_cell_replaces_text_and_null_in_place() {
+        let mut builder = DataSetBuilder::new(vec![
+            ("id".to_string(), true),
+            ("nombre".to_string(), false),
+        ]);
+        builder.push_text(0, "1");
+        builder.push_text(1, "Ana");
+        builder.end_row();
+        builder.push_text(0, "2");
+        builder.push_null(1);
+        builder.end_row();
+        let mut data = builder.finish();
+        assert!(data.set_cell(0, 1, Some("Beatriz")));
+        assert!(data.set_cell(1, 1, Some("Luis")));
+        assert_eq!(data.cell(0, 1), CellRef::Data(b"Beatriz"));
+        assert_eq!(data.cell(1, 1), CellRef::Data(b"Luis"));
+        assert_eq!(data.cell(0, 0), CellRef::Data(b"1"));
+        assert!(data.set_cell(0, 1, None));
+        assert_eq!(data.cell(0, 1), CellRef::Null);
+        assert_eq!(data.cell(1, 1), CellRef::Data(b"Luis"));
+        assert!(!data.set_cell(9, 0, Some("x")));
+        assert!(!data.set_cell(0, 9, Some("x")));
     }
 
     #[test]
