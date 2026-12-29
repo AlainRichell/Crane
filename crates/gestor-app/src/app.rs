@@ -999,11 +999,9 @@ impl App {
             self.qb.popup = None;
         }
         // Suprimir deletes the filter row under the cursor (same as its ×
-        // button) while another row exists. On the Value step the key stays a
-        // normal text-editing Delete.
-        if matches!(step, BuilderStep::Column | BuilderStep::Operator)
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-        {
+        // button) on any step while another row exists; Value text editing
+        // uses Backspace.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
             if self.tabs[pos].builder.filters.len() > 1 {
                 self.tabs[pos].builder.filters.remove(row);
                 let b = &self.tabs[pos].builder;
@@ -5120,6 +5118,31 @@ mod full_frame_bench {
         // Last remaining filter is kept (× is disabled too).
         run(&ctx, &mut app, del());
         assert_eq!(app.tabs[0].builder.filters.len(), 1);
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
+        // Delete also removes the row when the cursor sits on the Value step.
+        app.tabs[0].builder.filters = vec![
+            FilterDraft {
+                column: Some("columna_0".into()),
+                operator: Operator::Eq,
+                value: "a".into(),
+                join: Join::And,
+                enabled: true,
+                operator_confirmed: true,
+            },
+            FilterDraft {
+                column: Some("columna_1".into()),
+                operator: Operator::Eq,
+                value: "b".into(),
+                join: Join::And,
+                enabled: true,
+                operator_confirmed: true,
+            },
+        ];
+        app.qb.cursor = (0, BuilderStep::Value);
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, del());
+        assert_eq!(app.tabs[0].builder.filters.len(), 1);
+        assert_eq!(app.tabs[0].builder.filters[0].column.as_deref(), Some("columna_1"));
         assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
     }
 
