@@ -114,6 +114,49 @@ struct FilterDraft {
     operator: Operator,
     value: String,
     join: Join,
+    enabled: bool,
+    /// True once the operator was explicitly chosen (menu/Enter); drives the
+    /// keyboard cursor position when the builder regains focus.
+    operator_confirmed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BuilderStep {
+    Column,
+    Operator,
+    Value,
+}
+
+#[derive(Clone)]
+struct BuilderPopup {
+    row: usize,
+    step: BuilderStep,
+    search: String,
+    highlight: usize,
+}
+
+/// Keyboard state of the query builder (active tab): cursor over
+/// (filter row, step), open type-to-search dropdown and its geometry.
+struct BuilderUi {
+    focus: bool,
+    cursor: (usize, BuilderStep),
+    popup: Option<BuilderPopup>,
+    apply: bool,
+    bar_rect: Rect,
+    popup_rect: Rect,
+}
+
+impl BuilderUi {
+    fn new() -> Self {
+        Self {
+            focus: false,
+            cursor: (0, BuilderStep::Column),
+            popup: None,
+            apply: false,
+            bar_rect: Rect::NOTHING,
+            popup_rect: Rect::NOTHING,
+        }
+    }
 }
 
 struct BuilderState {
@@ -133,6 +176,8 @@ impl BuilderState {
                 operator: Operator::Eq,
                 value: String::new(),
                 join: Join::And,
+                enabled: true,
+                operator_confirmed: false,
             }],
             order_column: None,
             order_dir: SortDir::Asc,
@@ -142,9 +187,35 @@ impl BuilderState {
         }
     }
 
+    /// Where the keyboard cursor lands when focusing the builder: the next
+    /// step after the last completed one on the last enabled filter.
+    fn initial_step(&self) -> (usize, BuilderStep) {
+        let n = self.filters.len();
+        if n == 0 {
+            return (0, BuilderStep::Column);
+        }
+        let mut i = n - 1;
+        while i > 0 && !self.filters[i].enabled {
+            i -= 1;
+        }
+        let d = &self.filters[i];
+        if d.column.is_none() || !d.enabled {
+            (i, BuilderStep::Column)
+        } else if !d.operator_confirmed {
+            (i, BuilderStep::Operator)
+        } else if d.operator.needs_value() {
+            (i, BuilderStep::Value)
+        } else {
+            (i, BuilderStep::Operator)
+        }
+    }
+
     fn to_spec(&self, database: &str, table: &str, columns: &[String]) -> Result<QuerySpec, String> {
         let mut filters = Vec::new();
         for (index, draft) in self.filters.iter().enumerate() {
+            if !draft.enabled {
+                continue;
+            }
             if draft.column.is_none() {
                 // An untouched blank row means "no filter".
                 if draft.value.trim().is_empty() && draft.operator == Operator::Eq {
@@ -293,6 +364,8 @@ pub struct App {
     filter_sel: Option<(String, u64, String, String)>,
     /// Set when arrows moved the selection so the tree scrolls to it once.
     filter_sel_changed: bool,
+    /// Query-builder keyboard focus / dropdown state.
+    qb: BuilderUi,
     perf: PerfLog,
 }
 
@@ -332,6 +405,7 @@ impl App {
             filter_requested: HashSet::new(),
             filter_sel: None,
             filter_sel_changed: false,
+            qb: BuilderUi::new(),
             perf,
         }
     }
@@ -575,12 +649,14 @@ impl App {
     }
 
     fn open_table(&mut self, conn_id: u64, database: String, table: String) {
-        if let Some(tab) = self
+        if let Some(pos) = self
             .tabs
             .iter()
-            .find(|t| t.conn_id == conn_id && t.database == database && t.table == table)
+            .position(|t| t.conn_id == conn_id && t.database == database && t.table == table)
         {
-            self.active_tab = Some(tab.id);
+            let id = self.tabs[pos].id;
+            self.active_tab = Some(id);
+            self.focus_builder(pos);
             return;
         }
         if !self.workers.contains_key(&conn_id) {
@@ -619,6 +695,23 @@ impl App {
                 spec,
             });
         }
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.focus_builder(pos);
+        }
+    }
+
+    /// Give the query builder keyboard focus with the cursor on the next
+    /// step after the last completed field of the last filter.
+    fn focus_builder(&mut self, tab_pos: usize) {
+        self.qb.cursor = self.tabs[tab_pos].builder.initial_step();
+        self.qb.popup = None;
+        self.qb.focus = true;
+        let ctx = self.ctx.clone();
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
     }
 
     fn apply_query(&mut self, tab_id: u64) {
@@ -785,10 +878,197 @@ impl App {
             });
     }
 
+    /// Keyboard driver for the query builder: type-to-search dropdowns on
+    /// Column/Operator (Up/Down move the highlight, Enter picks and advances),
+    /// free text on Value (Enter adds a new filter row when non-empty) and
+    /// Ctrl+Enter to run the query. Esc closes the dropdown, then unfocuses.
+    fn capture_builder_keys(&mut self, ui: &mut Ui) {
+        if self.dialog.is_some() || self.connect_dialog.is_some() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        // Click outside the builder bar (or its open dropdown) releases focus.
+        if self.qb.focus {
+            let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+            if let Some(pos) = pressed {
+                let in_popup = self.qb.popup.is_some() && self.qb.popup_rect.contains(pos);
+                if !self.qb.bar_rect.contains(pos) && !in_popup {
+                    self.qb.focus = false;
+                    self.qb.popup = None;
+                }
+            }
+        }
+        if !self.qb.focus {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.qb.popup.is_some() {
+                self.qb.popup = None;
+            } else {
+                self.qb.focus = false;
+            }
+            return;
+        }
+        let Some(pos) = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+        else {
+            self.qb.focus = false;
+            return;
+        };
+        let ready = matches!(self.tabs[pos].state, TabState::Ready)
+            && self.tabs[pos].data.is_some()
+            && !self.tabs[pos].pending;
+        if !ready {
+            return;
+        }
+        if ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+        }) {
+            self.qb.apply = true;
+            return;
+        }
+        let len = self.tabs[pos].builder.filters.len();
+        if len == 0 {
+            return;
+        }
+        let (mut row, mut step) = self.qb.cursor;
+        if row >= len {
+            row = len - 1;
+            step = BuilderStep::Column;
+            self.qb.cursor = (row, step);
+        }
+        // Another text input (limit, sidebar filter...) owns the keyboard.
+        if ctx.egui_wants_keyboard_input() {
+            let value_focused = step == BuilderStep::Value
+                && ctx.memory(|m| m.focused()) == Some(qb_value_id(row));
+            if !value_focused {
+                return;
+            }
+        }
+        if self.qb.popup.as_ref().is_some_and(|p| p.row != row || p.step != step) {
+            self.qb.popup = None;
+        }
+        match step {
+            BuilderStep::Column | BuilderStep::Operator => {
+                if ui.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.alt) {
+                    return;
+                }
+                let columns: Vec<String> = self.tabs[pos]
+                    .data
+                    .as_ref()
+                    .map(|d| d.columns().iter().map(|c| c.name().to_string()).collect())
+                    .unwrap_or_default();
+                let all = qb_choices(step, &columns);
+                let mut typed = String::new();
+                ui.input_mut(|i| {
+                    i.events.retain(|e| {
+                        if let egui::Event::Text(t) = e {
+                            if !t.chars().any(|c| c.is_control()) {
+                                typed.push_str(t);
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                });
+                let backspace =
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace));
+                let down =
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                let enter =
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                if !typed.is_empty() || backspace {
+                    if self.qb.popup.is_none() {
+                        qb_open_popup(&self.tabs[pos].builder, &mut self.qb, row, step, &columns);
+                    }
+                    if let Some(popup) = self.qb.popup.as_mut() {
+                        if backspace {
+                            popup.search.pop();
+                        }
+                        if !typed.is_empty() {
+                            popup.search.push_str(&typed);
+                        }
+                        let vis = qb_visible_choices(&all, &popup.search).len();
+                        popup.highlight = if vis == 0 {
+                            0
+                        } else {
+                            popup.highlight.min(vis - 1)
+                        };
+                        // New search text always highlights the closest option.
+                        if !typed.is_empty() {
+                            popup.highlight = 0;
+                        }
+                    }
+                    return;
+                }
+                if down || up {
+                    if self.qb.popup.is_none() {
+                        qb_open_popup(&self.tabs[pos].builder, &mut self.qb, row, step, &columns);
+                    }
+                    if let Some(popup) = self.qb.popup.as_mut() {
+                        let vis = qb_visible_choices(&all, &popup.search).len();
+                        if vis > 0 {
+                            if down {
+                                popup.highlight = (popup.highlight + 1).min(vis - 1);
+                            } else {
+                                popup.highlight = popup.highlight.saturating_sub(1);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if enter {
+                    if let Some(popup) = self.qb.popup.clone() {
+                        let vis = qb_visible_choices(&all, &popup.search);
+                        if let Some((_, choice)) = vis
+                            .get(popup.highlight.min(vis.len().saturating_sub(1)))
+                            .map(|c| (*c).clone())
+                        {
+                            qb_apply_choice(&mut self.tabs[pos], &mut self.qb, row, step, choice);
+                        } else {
+                            self.qb.popup = None;
+                        }
+                    } else if step == BuilderStep::Column
+                        && self.tabs[pos].builder.filters[row].column.is_none()
+                    {
+                        qb_open_popup(&self.tabs[pos].builder, &mut self.qb, row, step, &columns);
+                    } else {
+                        let cur =
+                            draft_field_label(&self.tabs[pos].builder.filters[row], step);
+                        let choice = all
+                            .into_iter()
+                            .find(|(l, _)| *l == cur)
+                            .map(|(_, c)| c);
+                        if let Some(c) = choice {
+                            qb_apply_choice(&mut self.tabs[pos], &mut self.qb, row, step, c);
+                        }
+                    }
+                }
+            }
+            BuilderStep::Value => {
+                let enter =
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                if enter {
+                    let ok = self.tabs[pos].builder.filters.get(row).is_some_and(|d| {
+                        d.enabled
+                            && d.column.is_some()
+                            && !d.value.trim().is_empty()
+                    });
+                    if ok {
+                        qb_add_filter(&mut self.tabs[pos].builder, &mut self.qb);
+                    }
+                }
+            }
+        }
+    }
+
     /// Type-to-filter: while no text input is focused (and no dialog is open),
     /// printable keystrokes go straight into the sidebar filter input.
     fn capture_type_to_filter(&mut self, ui: &mut Ui) {
-        if self.dialog.is_some() || self.connect_dialog.is_some() {
+        if self.dialog.is_some() || self.connect_dialog.is_some() || self.qb.focus {
             return;
         }
         let fid = conn_filter_id();
@@ -1411,7 +1691,7 @@ impl App {
             .active_tab
             .and_then(|id| self.tabs.iter().position(|t| t.id == id));
         let mut apply_tab: Option<u64> = None;
-        egui::Panel::bottom("query-builder")
+        let panel = egui::Panel::bottom("query-builder")
             .resizable(false)
             .frame(
                 egui::Frame::NONE
@@ -1426,13 +1706,14 @@ impl App {
                 if ready {
                     let pos = active_pos.unwrap();
                     let tab = &mut self.tabs[pos];
-                    if builder_controls(ui, tab) {
+                    if builder_controls(ui, tab, &mut self.qb) {
                         apply_tab = Some(tab.id);
                     }
                 } else {
                     builder_disabled_preview(ui);
                 }
             });
+        self.qb.bar_rect = panel.response.rect;
         if let Some(tab_id) = apply_tab {
             self.apply_query(tab_id);
         }
@@ -1714,6 +1995,7 @@ impl App {
         }
         let events = ui.input(|i| i.events.len());
         self.poll_events();
+        self.capture_builder_keys(ui);
         self.capture_type_to_filter(ui);
         self.title_bar(ui);
         self.toolbar(ui);
@@ -2074,7 +2356,277 @@ fn paint_database_icon(painter: &Painter, rect: Rect, color: Color32) {
 
 /// Draws the builder bound to the active tab. Returns true when `Aplicar` was
 /// clicked (the caller runs the query).
-fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
+#[derive(Clone, PartialEq)]
+enum QbChoice {
+    NoColumn,
+    Column(String),
+    Op(Operator),
+}
+
+fn qb_value_id(row: usize) -> egui::Id {
+    egui::Id::unique(("qb_value", row))
+}
+
+fn qb_choices(step: BuilderStep, columns: &[String]) -> Vec<(String, QbChoice)> {
+    match step {
+        BuilderStep::Column => {
+            let mut out = vec![("—".to_string(), QbChoice::NoColumn)];
+            for c in columns {
+                out.push((c.clone(), QbChoice::Column(c.clone())));
+            }
+            out
+        }
+        BuilderStep::Operator => Operator::ALL
+            .iter()
+            .map(|op| (op.name().to_string(), QbChoice::Op(*op)))
+            .collect(),
+        BuilderStep::Value => Vec::new(),
+    }
+}
+
+/// Options matching `search`, closest first: prefix matches ahead of
+/// substrings, then shortest, then alphabetical.
+fn qb_visible_choices<'a>(
+    all: &'a [(String, QbChoice)],
+    search: &str,
+) -> Vec<&'a (String, QbChoice)> {
+    let s = search.trim().to_lowercase();
+    if s.is_empty() {
+        return all.iter().collect();
+    }
+    let mut hits: Vec<&(String, QbChoice)> = all
+        .iter()
+        .filter(|(l, _)| l.to_lowercase().contains(&s))
+        .collect();
+    hits.sort_by(|a, b| {
+        let ap = a.0.to_lowercase().starts_with(&s);
+        let bp = b.0.to_lowercase().starts_with(&s);
+        bp.cmp(&ap)
+            .then_with(|| a.0.chars().count().cmp(&b.0.chars().count()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    hits
+}
+
+fn draft_field_label(draft: &FilterDraft, step: BuilderStep) -> String {
+    match step {
+        BuilderStep::Column => draft.column.clone().unwrap_or_else(|| "—".into()),
+        BuilderStep::Operator => draft.operator.name().to_string(),
+        BuilderStep::Value => draft.value.clone(),
+    }
+}
+
+fn qb_open_popup(
+    builder: &BuilderState,
+    qb: &mut BuilderUi,
+    row: usize,
+    step: BuilderStep,
+    columns: &[String],
+) {
+    let all = qb_choices(step, columns);
+    let cur = builder
+        .filters
+        .get(row)
+        .map(|d| draft_field_label(d, step))
+        .unwrap_or_default();
+    let highlight = all.iter().position(|(l, _)| *l == cur).unwrap_or(0);
+    qb.cursor = (row, step);
+    qb.popup = Some(BuilderPopup {
+        row,
+        step,
+        search: String::new(),
+        highlight,
+    });
+}
+
+fn qb_add_filter(builder: &mut BuilderState, qb: &mut BuilderUi) {
+    builder.filters.push(FilterDraft {
+        column: None,
+        operator: Operator::Eq,
+        value: String::new(),
+        join: Join::And,
+        enabled: true,
+        operator_confirmed: false,
+    });
+    qb.cursor = (builder.filters.len() - 1, BuilderStep::Column);
+    qb.popup = None;
+}
+
+fn qb_apply_choice(
+    tab: &mut TableTab,
+    qb: &mut BuilderUi,
+    row: usize,
+    step: BuilderStep,
+    choice: QbChoice,
+) {
+    qb.popup = None;
+    let mut add_row = false;
+    if let Some(d) = tab.builder.filters.get_mut(row) {
+        match (step, choice) {
+            (BuilderStep::Column, QbChoice::NoColumn) => {
+                d.column = None;
+                d.operator_confirmed = false;
+                qb.cursor = (row, BuilderStep::Column);
+            }
+            (BuilderStep::Column, QbChoice::Column(c)) => {
+                if d.column.as_deref() != Some(c.as_str()) {
+                    d.operator_confirmed = false;
+                }
+                d.column = Some(c);
+                qb.cursor = (row, BuilderStep::Operator);
+            }
+            (BuilderStep::Operator, QbChoice::Op(op)) => {
+                d.operator = op;
+                d.operator_confirmed = true;
+                if op.needs_value() {
+                    qb.cursor = (row, BuilderStep::Value);
+                } else {
+                    add_row = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if add_row {
+        qb_add_filter(&mut tab.builder, qb);
+    }
+}
+
+fn qb_field(
+    ui: &mut Ui,
+    p: &theme::Palette,
+    width: f32,
+    label: &str,
+    placeholder: bool,
+    focused: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let bg = if enabled { p.surface } else { p.chrome };
+    ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+    let border = if focused { p.accent } else { p.border };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(if focused { 1.5 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    let col = if !enabled || placeholder { p.muted } else { p.text };
+    ui.painter()
+        .with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)))
+        .text(
+            Pos2::new(rect.left() + 6.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font(12.0),
+            col,
+        );
+    paint_chevron(
+        ui.painter(),
+        Pos2::new(rect.right() - 10.0, rect.center().y),
+        true,
+        p.muted,
+    );
+    resp
+}
+
+fn qb_render_popup(
+    ui: &mut Ui,
+    p: &theme::Palette,
+    tab: &mut TableTab,
+    qb: &mut BuilderUi,
+    columns: &[String],
+    col_rects: &[Rect],
+    op_rects: &[Rect],
+) {
+    let Some(popup) = qb.popup.clone() else {
+        return;
+    };
+    if popup.row >= tab.builder.filters.len() {
+        qb.popup = None;
+        return;
+    }
+    let all = qb_choices(popup.step, columns);
+    let anchor = match popup.step {
+        BuilderStep::Column => col_rects.get(popup.row).copied().unwrap_or(Rect::NOTHING),
+        BuilderStep::Operator => op_rects.get(popup.row).copied().unwrap_or(Rect::NOTHING),
+        BuilderStep::Value => Rect::NOTHING,
+    };
+    if anchor == Rect::NOTHING {
+        return;
+    }
+    let visible = qb_visible_choices(&all, &popup.search);
+    let mut hovered: Option<usize> = None;
+    let mut chosen: Option<QbChoice> = None;
+    let width = anchor.width().max(160.0);
+    let area = egui::Area::new(egui::Id::unique("qb_popup"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(Pos2::new(anchor.left(), anchor.top() - 2.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(p.window)
+                .stroke(Stroke::new(1.0, p.border_strong))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(4)
+                .show(ui, |ui| {
+                    ui.set_width(width - 8.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    egui::ScrollArea::vertical()
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            if visible.is_empty() {
+                                ui.label(
+                                    RichText::new("Sin coincidencias").size(11.0).color(p.muted),
+                                );
+                            }
+                            for (i, (label, choice)) in visible.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 20.0),
+                                    Sense::click(),
+                                );
+                                if i == popup.highlight {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(2),
+                                        p.selected,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(2),
+                                        p.hover,
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 6.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label.as_str(),
+                                    font(12.0),
+                                    p.text,
+                                );
+                                if resp.hovered() {
+                                    hovered = Some(i);
+                                }
+                                if resp.clicked() {
+                                    chosen = Some((*choice).clone());
+                                }
+                            }
+                        });
+                });
+        });
+    qb.popup_rect = area.response.rect;
+    if let Some(h) = hovered {
+        if let Some(pop) = qb.popup.as_mut() {
+            pop.highlight = h;
+        }
+    }
+    if let Some(choice) = chosen {
+        qb_apply_choice(tab, qb, popup.row, popup.step, choice);
+    }
+}
+
+fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool {
     let p = palette();
     let columns: Vec<String> = tab
         .data
@@ -2082,15 +2634,30 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
         .map(|data| data.columns().iter().map(|c| c.name().to_string()).collect())
         .unwrap_or_default();
     let pending = tab.pending;
-    let mut apply = false;
+    let mut apply = std::mem::take(&mut qb.apply);
+    let filter_count = tab.builder.filters.len();
+    if qb.cursor.0 >= filter_count {
+        qb.cursor = tab.builder.initial_step();
+        qb.popup = None;
+    }
+    let mut col_rects: Vec<Rect> = vec![Rect::NOTHING; filter_count];
+    let mut op_rects: Vec<Rect> = vec![Rect::NOTHING; filter_count];
 
     ui.add_enabled_ui(!pending, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("CONSTRUCTOR DE CONSULTA")
-                    .font(bold_font(10.0))
-                    .color(p.muted),
+            let head = ui.add(
+                egui::Label::new(
+                    RichText::new("CONSTRUCTOR DE CONSULTA")
+                        .font(bold_font(10.0))
+                        .color(p.muted),
+                )
+                .sense(Sense::click()),
             );
+            if head.clicked() {
+                qb.focus = true;
+                qb.popup = None;
+                qb.cursor = tab.builder.initial_step();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let apply_btn = ui.add(
                     egui::Button::new(
@@ -2106,6 +2673,10 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
                 }
                 if ui.add(egui::Button::new("Limpiar")).clicked() {
                     tab.builder = BuilderState::new();
+                    if qb.focus {
+                        qb.cursor = (0, BuilderStep::Column);
+                        qb.popup = None;
+                    }
                 }
                 let sql_label = if tab.builder.show_sql {
                     "Ocultar SQL"
@@ -2119,35 +2690,106 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
         });
 
         let mut remove_index: Option<usize> = None;
-        let filter_count = tab.builder.filters.len();
         for index in 0..filter_count {
+            let mut open_popup_for: Option<BuilderStep> = None;
+            let mut click_value = false;
             ui.horizontal(|ui| {
                 let draft = &mut tab.builder.filters[index];
-                let column_text = draft.column.clone().unwrap_or_else(|| "Columna".into());
-                egui::ComboBox::from_id_salt(("qb_col", index))
-                    .selected_text(column_text)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.column, None, "—");
-                        for column in &columns {
-                            ui.selectable_value(&mut draft.column, Some(column.clone()), column.as_str());
-                        }
-                    });
-                egui::ComboBox::from_id_salt(("qb_op", index))
-                    .selected_text(draft.operator.name())
-                    .width(118.0)
-                    .show_ui(ui, |ui| {
-                        for operator in Operator::ALL {
-                            ui.selectable_value(&mut draft.operator, operator, operator.name());
-                        }
-                    });
-                ui.add_enabled(
-                    draft.operator.needs_value(),
-                    egui::TextEdit::singleline(&mut draft.value)
-                        .desired_width(170.0)
-                        .hint_text("Valor"),
+                let row_enabled = draft.enabled;
+                // Toggle checkbox: disable/enable this filter without deleting.
+                let (cbox, cresp) = ui.allocate_exact_size(Vec2::new(16.0, 22.0), Sense::click());
+                let bx = Rect::from_center_size(cbox.center(), Vec2::splat(13.0));
+                ui.painter().rect_filled(
+                    bx,
+                    CornerRadius::same(2),
+                    if row_enabled { p.surface } else { p.chrome },
                 );
-                ui.add_enabled_ui(index > 0, |ui| {
+                ui.painter().rect_stroke(
+                    bx,
+                    CornerRadius::same(2),
+                    Stroke::new(
+                        1.0,
+                        if cresp.hovered() {
+                            p.muted
+                        } else {
+                            p.border_strong
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                if row_enabled {
+                    let c = bx.center();
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x - 3.2, c.y + 0.2), Pos2::new(c.x - 0.8, c.y + 2.8)],
+                        Stroke::new(1.5, p.accent),
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x - 0.8, c.y + 2.8), Pos2::new(c.x + 3.6, c.y - 2.6)],
+                        Stroke::new(1.5, p.accent),
+                    );
+                }
+                let cresp = cresp.on_hover_text(if row_enabled {
+                    "Desactivar filtro (no se aplica)"
+                } else {
+                    "Activar filtro"
+                });
+                if cresp.clicked() {
+                    draft.enabled = !row_enabled;
+                }
+
+                let focused_col = qb.focus && qb.cursor == (index, BuilderStep::Column);
+                let col_label = draft.column.clone().unwrap_or_else(|| "Columna".into());
+                let col_resp = qb_field(
+                    ui,
+                    &p,
+                    150.0,
+                    &col_label,
+                    draft.column.is_none(),
+                    focused_col,
+                    row_enabled,
+                );
+                col_rects[index] = col_resp.rect;
+                if col_resp.clicked() {
+                    open_popup_for = Some(BuilderStep::Column);
+                }
+
+                let focused_op = qb.focus && qb.cursor == (index, BuilderStep::Operator);
+                let op_resp = qb_field(
+                    ui,
+                    &p,
+                    118.0,
+                    draft.operator.name(),
+                    false,
+                    focused_op,
+                    row_enabled,
+                );
+                op_rects[index] = op_resp.rect;
+                if op_resp.clicked() {
+                    open_popup_for = Some(BuilderStep::Operator);
+                }
+
+                let val_id = qb_value_id(index);
+                let val_enabled = row_enabled && draft.operator.needs_value();
+                let val_resp = ui.add_enabled(
+                    val_enabled,
+                    egui::TextEdit::singleline(&mut draft.value)
+                        .id(val_id)
+                        .desired_width(170.0)
+                        .hint_text("Valor")
+                        .font(font(12.0)),
+                );
+                if val_resp.clicked() {
+                    click_value = true;
+                }
+                if qb.focus && qb.cursor == (index, BuilderStep::Value) && val_enabled {
+                    if ui.ctx().memory(|m| m.focused()) != Some(val_id) {
+                        val_resp.request_focus();
+                    }
+                } else if ui.ctx().memory(|m| m.focused()) == Some(val_id) {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(val_id));
+                }
+
+                ui.add_enabled_ui(index > 0 && row_enabled, |ui| {
                     egui::ComboBox::from_id_salt(("qb_join", index))
                         .selected_text(draft.join.name())
                         .width(52.0)
@@ -2168,19 +2810,30 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
                     remove_index = Some(index);
                 }
             });
+            if let Some(step) = open_popup_for {
+                qb.focus = true;
+                qb_open_popup(&tab.builder, qb, index, step, &columns);
+            }
+            if click_value {
+                qb.focus = true;
+                qb.cursor = (index, BuilderStep::Value);
+                qb.popup = None;
+            }
         }
         if let Some(index) = remove_index {
             tab.builder.filters.remove(index);
+            if qb.cursor.0 == index {
+                qb.cursor = tab.builder.initial_step();
+            } else if qb.cursor.0 > index {
+                qb.cursor.0 -= 1;
+            }
+            qb.popup = None;
         }
 
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new("+ Filtro")).clicked() {
-                tab.builder.filters.push(FilterDraft {
-                    column: None,
-                    operator: Operator::Eq,
-                    value: String::new(),
-                    join: Join::And,
-                });
+                qb.focus = true;
+                qb_add_filter(&mut tab.builder, qb);
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Orden").size(11.0).color(p.muted));
@@ -2238,6 +2891,9 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab) -> bool {
         }
     });
 
+    if !pending {
+        qb_render_popup(ui, &p, tab, qb, &columns, &col_rects, &op_rects);
+    }
     apply
 }
 
@@ -3740,6 +4396,7 @@ mod full_frame_bench {
             filter_requested: HashSet::new(),
             filter_sel: None,
             filter_sel_changed: false,
+            qb: BuilderUi::new(),
             perf: PerfLog::disabled(),
         }
     }
@@ -4063,6 +4720,87 @@ mod full_frame_bench {
             Some("ventas_2024")
         );
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
+    fn builder_keyboard_flow_and_disabled_filter_semantics() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(20, 4));
+        let (tx, _rx) = channel();
+        app.workers.insert(1, tx);
+        app.focus_builder(0);
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Column));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let text = |t: &str| vec![egui::Event::Text(t.into())];
+        let key = |k: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        run(&ctx, &mut app, vec![]);
+        // Type-to-search column: dropdown opens filtered, closest highlighted.
+        run(&ctx, &mut app, text("colu"));
+        let pop = app.qb.popup.clone().expect("column popup opens on typing");
+        assert_eq!(pop.search, "colu");
+        assert_eq!(pop.highlight, 0);
+        // Down + Enter picks the second match and advances to Operator.
+        run(&ctx, &mut app, vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)]);
+        run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(
+            app.tabs[0].builder.filters[0].column.as_deref(),
+            Some("columna_1")
+        );
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Operator));
+        // Operator search + Enter advances to Value.
+        run(&ctx, &mut app, text("cont"));
+        run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let f0 = &app.tabs[0].builder.filters[0];
+        assert_eq!(f0.operator, Operator::Contains);
+        assert!(f0.operator_confirmed);
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
+        // Value: typing goes to the text field; Enter adds a new filter row.
+        run(&ctx, &mut app, text("abc"));
+        assert_eq!(app.tabs[0].builder.filters[0].value, "abc");
+        run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.tabs[0].builder.filters.len(), 2);
+        assert_eq!(app.qb.cursor, (1, BuilderStep::Column));
+        assert_eq!(app.tabs[0].builder.filters[1].join, Join::And);
+        // Empty value: Enter must not add a row.
+        app.qb.cursor = (1, BuilderStep::Value);
+        app.tabs[0].builder.filters[1].column = Some("columna_0".into());
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.tabs[0].builder.filters.len(), 2);
+        // Cursor rule on refocus: last filter with column but operator not
+        // confirmed lands on Operator; trailing disabled rows are skipped.
+        app.tabs[0].builder.filters[1].operator_confirmed = false;
+        assert_eq!(app.tabs[0].builder.initial_step(), (1, BuilderStep::Operator));
+        app.tabs[0].builder.filters[1].enabled = false;
+        assert_eq!(app.tabs[0].builder.initial_step(), (0, BuilderStep::Value));
+        // Disabled filters stay out of SQL and validation.
+        let cols = vec!["columna_0".to_string(), "columna_1".to_string()];
+        assert!(app.tabs[0].builder.to_spec("db", "t", &cols).is_ok());
+        let spec = app.tabs[0].builder.to_spec("db", "t", &cols).unwrap();
+        assert_eq!(spec.filters.len(), 1);
+        assert_eq!(spec.filters[0].column, "columna_1");
+        // Ctrl+Enter runs the query from any step.
+        run(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Enter, egui::Modifiers::CTRL)],
+        );
+        assert!(app.tabs[0].pending, "Ctrl+Enter applies the query");
+        assert!(app.qb.focus, "builder keeps keyboard focus after applying");
     }
 
     #[test]
