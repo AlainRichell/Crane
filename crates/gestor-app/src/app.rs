@@ -442,6 +442,11 @@ pub struct App {
     tree_sel_changed: bool,
     /// Visible tree rows collected during the last sidebar render.
     tree_rows: Vec<TreeRow>,
+    /// Manual collapse state while a table filter is active (auto-expanded
+    /// otherwise); reset whenever the filter text changes.
+    filter_collapse_for: String,
+    filter_collapsed_conns: HashSet<u64>,
+    filter_collapsed_dbs: HashSet<(u64, String)>,
     perf: PerfLog,
 }
 
@@ -484,6 +489,9 @@ impl App {
             tree_sel: None,
             tree_sel_changed: false,
             tree_rows: Vec::new(),
+            filter_collapse_for: String::new(),
+            filter_collapsed_conns: HashSet::new(),
+            filter_collapsed_dbs: HashSet::new(),
             perf,
         }
     }
@@ -997,6 +1005,7 @@ impl App {
         if self.grid_focused() {
             return;
         }
+        self.sync_filter_collapse();
         let ctx = ui.ctx().clone();
         if ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused()) == Some(conn_filter_id()) {
             return;
@@ -1042,14 +1051,12 @@ impl App {
             match self.tree_sel.clone().unwrap() {
                 TreeRow::Conn(id) => {
                     if matches!(self.conn_state.get(&id), Some(ConnState::Connected)) {
-                        if !self.expanded_conns.remove(&id) {
-                            self.expanded_conns.insert(id);
-                        }
+                        self.toggle_conn_expanded(id);
                     } else {
                         self.request_connect(id);
                     }
                 }
-                TreeRow::Db(id, database) => self.toggle_db(id, database),
+                TreeRow::Db(id, database) => self.toggle_db_expanded(id, database),
                 TreeRow::Table(id, database, table) => self.open_table(id, database, table),
             }
             return;
@@ -1059,6 +1066,8 @@ impl App {
         if (left || right)
             && let Some(sel) = self.tree_sel.clone()
         {
+            let needle = self.table_filter.trim().to_lowercase();
+            let filtering = !needle.is_empty();
             if left {
                 match sel {
                     TreeRow::Table(id, database, _) => {
@@ -1066,12 +1075,21 @@ impl App {
                         self.tree_sel_changed = true;
                     }
                     TreeRow::Db(id, database) => {
-                        let expanded = self
-                            .trees
-                            .get(&id)
-                            .is_some_and(|t| t.expanded_dbs.contains(&database));
+                        let expanded = if filtering {
+                            !self
+                                .filter_collapsed_dbs
+                                .contains(&(id, database.clone()))
+                        } else {
+                            self.trees
+                                .get(&id)
+                                .is_some_and(|t| t.expanded_dbs.contains(&database))
+                        };
                         if expanded {
-                            if let Some(tree) = self.trees.get_mut(&id) {
+                            if filtering {
+                                if self.filter_db_has_matches(id, &database, &needle) {
+                                    self.filter_collapsed_dbs.insert((id, database));
+                                }
+                            } else if let Some(tree) = self.trees.get_mut(&id) {
                                 tree.expanded_dbs.remove(&database);
                             }
                         } else {
@@ -1080,35 +1098,54 @@ impl App {
                         }
                     }
                     TreeRow::Conn(id) => {
-                        self.expanded_conns.remove(&id);
+                        if filtering {
+                            let collapsed = self.filter_collapsed_conns.contains(&id);
+                            if !collapsed && self.filter_conn_has_matches(id, &needle) {
+                                self.filter_collapsed_conns.insert(id);
+                            }
+                        } else {
+                            self.expanded_conns.remove(&id);
+                        }
                     }
                 }
             } else {
                 match sel {
                     TreeRow::Conn(id) => {
-                        let has_children =
-                            matches!(self.conn_state.get(&id), Some(ConnState::Connected))
-                                && self
-                                    .trees
-                                    .get(&id)
-                                    .is_some_and(|t| !t.databases.is_empty());
-                        if has_children && !self.expanded_conns.contains(&id) {
-                            self.expanded_conns.insert(id);
+                        if filtering {
+                            if self.filter_conn_has_matches(id, &needle) {
+                                self.filter_collapsed_conns.remove(&id);
+                            }
+                        } else {
+                            let has_children =
+                                matches!(self.conn_state.get(&id), Some(ConnState::Connected))
+                                    && self
+                                        .trees
+                                        .get(&id)
+                                        .is_some_and(|t| !t.databases.is_empty());
+                            if has_children && !self.expanded_conns.contains(&id) {
+                                self.expanded_conns.insert(id);
+                            }
                         }
                     }
                     TreeRow::Db(id, database) => {
-                        let has_tables = self
-                            .trees
-                            .get(&id)
-                            .and_then(|t| t.tables.get(&database))
-                            .is_some_and(|r| r.as_ref().is_ok_and(|tables| !tables.is_empty()));
-                        let expanded = self
-                            .trees
-                            .get(&id)
-                            .is_some_and(|t| t.expanded_dbs.contains(&database));
-                        if has_tables && !expanded {
-                            if let Some(tree) = self.trees.get_mut(&id) {
-                                tree.expanded_dbs.insert(database);
+                        if filtering {
+                            if self.filter_db_has_matches(id, &database, &needle) {
+                                self.filter_collapsed_dbs.remove(&(id, database));
+                            }
+                        } else {
+                            let has_tables = self
+                                .trees
+                                .get(&id)
+                                .and_then(|t| t.tables.get(&database))
+                                .is_some_and(|r| r.as_ref().is_ok_and(|tables| !tables.is_empty()));
+                            let expanded = self
+                                .trees
+                                .get(&id)
+                                .is_some_and(|t| t.expanded_dbs.contains(&database));
+                            if has_tables && !expanded {
+                                if let Some(tree) = self.trees.get_mut(&id) {
+                                    tree.expanded_dbs.insert(database);
+                                }
                             }
                         }
                     }
@@ -1401,6 +1438,60 @@ impl App {
         }
     }
 
+    /// Drop manual collapses from a previous filter text (new search
+    /// auto-expands matching parents again).
+    fn sync_filter_collapse(&mut self) {
+        let needle = self.table_filter.trim().to_lowercase();
+        if self.filter_collapse_for != needle {
+            self.filter_collapse_for = needle;
+            self.filter_collapsed_conns.clear();
+            self.filter_collapsed_dbs.clear();
+        }
+    }
+
+    fn filter_conn_has_matches(&self, conn_id: u64, needle: &str) -> bool {
+        self.filtered_tables(needle)
+            .iter()
+            .any(|(c, _, _)| *c == conn_id)
+    }
+
+    fn filter_db_has_matches(&self, conn_id: u64, database: &str, needle: &str) -> bool {
+        self.filtered_tables(needle)
+            .iter()
+            .any(|(c, d, _)| *c == conn_id && d == database)
+    }
+
+    /// Enter/click toggle on a connection row: honors the filtered view.
+    fn toggle_conn_expanded(&mut self, id: u64) {
+        let needle = self.table_filter.trim().to_lowercase();
+        if !needle.is_empty() {
+            if !self.filter_conn_has_matches(id, &needle) {
+                return;
+            }
+            if !self.filter_collapsed_conns.remove(&id) {
+                self.filter_collapsed_conns.insert(id);
+            }
+        } else if !self.expanded_conns.remove(&id) {
+            self.expanded_conns.insert(id);
+        }
+    }
+
+    /// Enter/click toggle on a database row: honors the filtered view.
+    fn toggle_db_expanded(&mut self, id: u64, database: String) {
+        let needle = self.table_filter.trim().to_lowercase();
+        if !needle.is_empty() {
+            if !self.filter_db_has_matches(id, &database, &needle) {
+                return;
+            }
+            let key = (id, database);
+            if !self.filter_collapsed_dbs.remove(&key) {
+                self.filter_collapsed_dbs.insert(key);
+            }
+        } else {
+            self.toggle_db(id, database);
+        }
+    }
+
     fn grid_focused(&self) -> bool {
         self.active_tab
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
@@ -1654,6 +1745,7 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
+        self.sync_filter_collapse();
         let p = palette();
         let mut action: Option<SidebarAction> = None;
         let mut tree_rows: Vec<TreeRow> = Vec::new();
@@ -1843,7 +1935,11 @@ impl App {
                                 .get(&id)
                                 .cloned()
                                 .unwrap_or(ConnState::Idle);
-                            let expanded = filtering || self.expanded_conns.contains(&id);
+                            let expanded = if filtering {
+                                !self.filter_collapsed_conns.contains(&id)
+                            } else {
+                                self.expanded_conns.contains(&id)
+                            };
                             let tree_row = TreeRow::Conn(id);
                             let kb = self.tree_sel.as_ref() == Some(&tree_row);
                             let (resp, rect) = conn_row(
@@ -1866,7 +1962,7 @@ impl App {
                                 .map(|pos| pos.x <= rect.min.x + 20.0)
                                 .unwrap_or(false);
                             if resp.clicked() {
-                                if on_chevron && !filtering {
+                                if on_chevron {
                                     action = Some(SidebarAction::ToggleConn(id));
                                 } else {
                                     action = Some(SidebarAction::Select(id));
@@ -1941,8 +2037,13 @@ impl App {
                                             }
                                             conn_has_match = true;
                                         }
-                                        let db_open =
-                                            filtering || tree.expanded_dbs.contains(db_name);
+                                        let db_open = if filtering {
+                                            !self
+                                                .filter_collapsed_dbs
+                                                .contains(&(id, db_name.clone()))
+                                        } else {
+                                            tree.expanded_dbs.contains(db_name)
+                                        };
                                         let tree_row = TreeRow::Db(id, db_name.clone());
                                         let kb = self.tree_sel.as_ref() == Some(&tree_row);
                                         let (db_resp, _) = db_row(ui, db_name, db_open, kb);
@@ -2052,14 +2153,10 @@ impl App {
                 }
             }
             Some(SidebarAction::Delete(id)) => self.delete_connection(id),
-            Some(SidebarAction::ToggleConn(id)) => {
-                if !self.expanded_conns.remove(&id) {
-                    self.expanded_conns.insert(id);
-                }
-            }
+            Some(SidebarAction::ToggleConn(id)) => self.toggle_conn_expanded(id),
             Some(SidebarAction::Connect(id)) => self.request_connect(id),
             Some(SidebarAction::Disconnect(id)) => self.disconnect(id),
-            Some(SidebarAction::ToggleDb(id, database)) => self.toggle_db(id, database),
+            Some(SidebarAction::ToggleDb(id, database)) => self.toggle_db_expanded(id, database),
             Some(SidebarAction::OpenTable(id, database, table)) => {
                 self.open_table(id, database, table)
             }
@@ -5333,6 +5430,9 @@ mod full_frame_bench {
             tree_sel: None,
             tree_sel_changed: false,
             tree_rows: Vec::new(),
+            filter_collapse_for: String::new(),
+            filter_collapsed_conns: HashSet::new(),
+            filter_collapsed_dbs: HashSet::new(),
             perf: PerfLog::disabled(),
         }
     }
@@ -5544,6 +5644,76 @@ mod full_frame_bench {
         );
         assert_eq!(app2.table_filter, "tabla_12");
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
+    fn tree_collapse_expand_works_while_filtering() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, k: Option<egui::Key>| {
+            let events = k
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            );
+        };
+        use egui::Key::*;
+        app.table_filter = "tabla_".into();
+        run(&ctx, &mut app, None);
+        assert!(app.tree_rows.contains(&TreeRow::Table(1, "bd_prueba".into(), "tabla_1".into())));
+        app.tree_sel = Some(TreeRow::Table(1, "bd_prueba".into(), "tabla_1".into()));
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert_eq!(app.tree_sel, Some(TreeRow::Db(1, "bd_prueba".into())));
+        // Second Left collapses the db inside the filtered view only.
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert!(app.filter_collapsed_dbs.contains(&(1, "bd_prueba".into())));
+        assert!(app.trees[&1].expanded_dbs.contains("bd_prueba"));
+        run(&ctx, &mut app, None);
+        assert_eq!(
+            app.tree_rows,
+            vec![TreeRow::Conn(1), TreeRow::Db(1, "bd_prueba".into())]
+        );
+        // Collapsed db: Left selects the parent connection; Left again
+        // collapses the connection's filtered matches.
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert_eq!(app.tree_sel, Some(TreeRow::Conn(1)));
+        run(&ctx, &mut app, Some(ArrowLeft));
+        assert!(app.filter_collapsed_conns.contains(&1));
+        run(&ctx, &mut app, None);
+        assert_eq!(app.tree_rows, vec![TreeRow::Conn(1)]);
+        // Right expands back: connection, then database.
+        run(&ctx, &mut app, Some(ArrowRight));
+        assert!(!app.filter_collapsed_conns.contains(&1));
+        app.tree_sel = Some(TreeRow::Db(1, "bd_prueba".into()));
+        run(&ctx, &mut app, Some(ArrowRight));
+        assert!(!app.filter_collapsed_dbs.contains(&(1, "bd_prueba".into())));
+        run(&ctx, &mut app, None);
+        assert!(app.tree_rows.contains(&TreeRow::Table(1, "bd_prueba".into(), "tabla_0".into())));
+        // Enter toggles the filtered collapse too.
+        app.tree_sel = Some(TreeRow::Db(1, "bd_prueba".into()));
+        run(&ctx, &mut app, Some(Enter));
+        assert!(app.filter_collapsed_dbs.contains(&(1, "bd_prueba".into())));
+        // Changing the filter text forgets manual collapses.
+        app.table_filter = "tabla_2".into();
+        run(&ctx, &mut app, None);
+        assert!(app.filter_collapsed_dbs.is_empty());
+        assert!(app.filter_collapsed_conns.is_empty());
+        assert!(app.tree_rows.contains(&TreeRow::Table(1, "bd_prueba".into(), "tabla_2".into())));
     }
 
     #[test]
