@@ -998,6 +998,32 @@ impl App {
         if self.qb.popup.as_ref().is_some_and(|p| p.row != row || p.step != step) {
             self.qb.popup = None;
         }
+        // Suprimir deletes the filter row under the cursor (same as its ×
+        // button) while another row exists. On the Value step the key stays a
+        // normal text-editing Delete.
+        if matches!(step, BuilderStep::Column | BuilderStep::Operator)
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+        {
+            if self.tabs[pos].builder.filters.len() > 1 {
+                self.tabs[pos].builder.filters.remove(row);
+                let b = &self.tabs[pos].builder;
+                let mut cur = (row, step);
+                if cur.0 >= b.filters.len() {
+                    cur = b.initial_step();
+                }
+                if cur.1 == BuilderStep::Value {
+                    if let Some(d) = b.filters.get(cur.0) {
+                        if !d.enabled || !d.operator.needs_value() {
+                            cur.1 = BuilderStep::Operator;
+                        }
+                    }
+                }
+                self.qb.cursor = cur;
+                self.qb.popup = None;
+                qb_open_cursor_popup(&self.tabs[pos], &mut self.qb);
+            }
+            return;
+        }
         // Tab / Shift+Tab: step navigation only, never adds filters. Tab with
         // a menu open first commits the highlighted option (like Enter).
         let tab = self.qb_tab.take().or_else(|| {
@@ -5041,6 +5067,60 @@ mod full_frame_bench {
         );
         assert!(app.tabs[0].pending, "Ctrl+Enter applies the query");
         assert!(app.qb.focus, "builder keeps keyboard focus after applying");
+    }
+
+    #[test]
+    fn delete_key_removes_the_filter_under_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 3));
+        app.tabs[0].builder.filters = vec![
+            FilterDraft {
+                column: Some("columna_0".into()),
+                operator: Operator::Eq,
+                value: "a".into(),
+                join: Join::And,
+                enabled: true,
+                operator_confirmed: true,
+            },
+            FilterDraft {
+                column: Some("columna_1".into()),
+                operator: Operator::Eq,
+                value: String::new(),
+                join: Join::And,
+                enabled: true,
+                operator_confirmed: false,
+            },
+        ];
+        app.qb.focus = true;
+        app.qb.cursor = (1, BuilderStep::Column);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            app.preprocess_input(&mut input);
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let del = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, del());
+        assert_eq!(app.tabs[0].builder.filters.len(), 1);
+        assert_eq!(app.tabs[0].builder.filters[0].column.as_deref(), Some("columna_0"));
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
+        // Last remaining filter is kept (× is disabled too).
+        run(&ctx, &mut app, del());
+        assert_eq!(app.tabs[0].builder.filters.len(), 1);
+        assert_eq!(app.qb.cursor, (0, BuilderStep::Value));
     }
 
     #[test]
