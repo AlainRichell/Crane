@@ -2049,11 +2049,8 @@ impl App {
                                 }
                             }
                             if resp.double_clicked() {
-                                action = Some(if matches!(state, ConnState::Connected) && !filtering
-                                {
+                                action = Some(if matches!(state, ConnState::Connected) {
                                     SidebarAction::ToggleConn(id)
-                                } else if matches!(state, ConnState::Connected) {
-                                    SidebarAction::Select(id)
                                 } else {
                                     SidebarAction::Connect(id)
                                 });
@@ -2134,7 +2131,7 @@ impl App {
                                         if db_resp.clicked() {
                                             clicked_row = Some(tree_row);
                                         }
-                                        if db_resp.clicked() && !filtering {
+                                        if db_resp.clicked() {
                                             action = Some(SidebarAction::ToggleDb(
                                                 id,
                                                 db_name.clone(),
