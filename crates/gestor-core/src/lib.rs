@@ -13,5 +13,5 @@ pub mod sql;
 
 pub use connection::ConnectionConfig;
 pub use driver::DriverKind;
-pub use query::{Filter, Join, Operator, QuerySpec, SortDir, build_query};
+pub use query::{Filter, Join, Operator, QuerySpec, SortDir, build_query, split_values};
 pub use result::{CellRef, ColumnData, DataSet, DataSetBuilder};

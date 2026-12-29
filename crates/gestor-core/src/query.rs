@@ -12,14 +12,21 @@ pub enum Operator {
     Ge,
     Le,
     Contains,
+    NotContains,
     StartsWith,
     EndsWith,
+    In,
+    NotIn,
+    Between,
+    NotBetween,
+    Regexp,
+    NotRegexp,
     IsNull,
     IsNotNull,
 }
 
 impl Operator {
-    pub const ALL: [Operator; 11] = [
+    pub const ALL: [Operator; 18] = [
         Self::Eq,
         Self::Ne,
         Self::Gt,
@@ -27,8 +34,15 @@ impl Operator {
         Self::Ge,
         Self::Le,
         Self::Contains,
+        Self::NotContains,
         Self::StartsWith,
         Self::EndsWith,
+        Self::In,
+        Self::NotIn,
+        Self::Between,
+        Self::NotBetween,
+        Self::Regexp,
+        Self::NotRegexp,
         Self::IsNull,
         Self::IsNotNull,
     ];
@@ -41,9 +55,16 @@ impl Operator {
             Self::Lt => "<",
             Self::Ge => "≥",
             Self::Le => "≤",
-            Self::Contains => "contiene",
+            Self::Contains => "contiene (LIKE)",
+            Self::NotContains => "no contiene (NOT LIKE)",
             Self::StartsWith => "empieza con",
             Self::EndsWith => "termina con",
+            Self::In => "en lista (IN)",
+            Self::NotIn => "no en lista (NOT IN)",
+            Self::Between => "entre (BETWEEN)",
+            Self::NotBetween => "no entre (NOT BETWEEN)",
+            Self::Regexp => "regex (REGEXP)",
+            Self::NotRegexp => "no regex (NOT REGEXP)",
             Self::IsNull => "es nulo",
             Self::IsNotNull => "no es nulo",
         }
@@ -62,6 +83,13 @@ impl Operator {
             Self::Ge => ">=",
             Self::Le => "<=",
             Self::Contains | Self::StartsWith | Self::EndsWith => "LIKE",
+            Self::NotContains => "NOT LIKE",
+            Self::In => "IN",
+            Self::NotIn => "NOT IN",
+            Self::Between => "BETWEEN",
+            Self::NotBetween => "NOT BETWEEN",
+            Self::Regexp => "REGEXP",
+            Self::NotRegexp => "NOT REGEXP",
             Self::IsNull => "IS NULL",
             Self::IsNotNull => "IS NOT NULL",
         }
@@ -143,6 +171,17 @@ pub struct BuiltQuery {
     pub display: String,
 }
 
+/// Splits a comma-separated value list (`a, b, c`), trimming items and
+/// dropping empty ones. Used by IN lists and BETWEEN ranges.
+pub fn split_values(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Escapes LIKE wildcards so the user's text matches literally (`\` is MySQL's
 /// default LIKE escape character).
 pub fn escape_like(value: &str) -> String {
@@ -188,32 +227,67 @@ pub fn build_query(spec: &QuerySpec) -> BuiltQuery {
 
     for (index, filter) in spec.filters.iter().enumerate() {
         let column = quote_ident(&filter.column);
-        let param = match filter.operator {
-            Operator::Contains => Some(format!("%{}%", escape_like(&filter.value))),
-            Operator::StartsWith => Some(format!("{}%", escape_like(&filter.value))),
-            Operator::EndsWith => Some(format!("%{}", escape_like(&filter.value))),
-            Operator::IsNull | Operator::IsNotNull => None,
-            _ => Some(filter.value.clone()),
-        };
-        let (condition_sql, condition_display) = match &param {
-            Some(value) => (
-                format!("{column} {} ?", filter.operator.sql()),
-                format!("{column} {} {}", filter.operator.sql(), quote_string(value)),
-            ),
-            None => {
-                let text = format!("{column} {}", filter.operator.sql());
-                (text.clone(), text)
-            }
-        };
+        let (condition_sql, condition_display, cond_params): (String, String, Vec<String>) =
+            match filter.operator {
+                Operator::IsNull | Operator::IsNotNull => {
+                    let text = format!("{column} {}", filter.operator.sql());
+                    (text.clone(), text, Vec::new())
+                }
+                Operator::In | Operator::NotIn => {
+                    let mut vals = split_values(&filter.value);
+                    if vals.is_empty() {
+                        vals.push(filter.value.trim().to_string());
+                    }
+                    let marks = vec!["?"; vals.len()].join(", ");
+                    let shown = vals
+                        .iter()
+                        .map(|v| quote_string(v))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    (
+                        format!("{column} {} ({marks})", filter.operator.sql()),
+                        format!("{column} {} ({shown})", filter.operator.sql()),
+                        vals,
+                    )
+                }
+                Operator::Between | Operator::NotBetween => {
+                    let vals = split_values(&filter.value);
+                    let lo = vals.first().cloned().unwrap_or_default();
+                    let hi = vals.get(1).cloned().unwrap_or_else(|| lo.clone());
+                    (
+                        format!("{column} {} ? AND ?", filter.operator.sql()),
+                        format!(
+                            "{column} {} {} AND {}",
+                            filter.operator.sql(),
+                            quote_string(&lo),
+                            quote_string(&hi)
+                        ),
+                        vec![lo, hi],
+                    )
+                }
+                _ => {
+                    let param = match filter.operator {
+                        Operator::Contains | Operator::NotContains => {
+                            format!("%{}%", escape_like(&filter.value))
+                        }
+                        Operator::StartsWith => format!("{}%", escape_like(&filter.value)),
+                        Operator::EndsWith => format!("%{}", escape_like(&filter.value)),
+                        _ => filter.value.clone(),
+                    };
+                    (
+                        format!("{column} {} ?", filter.operator.sql()),
+                        format!("{column} {} {}", filter.operator.sql(), quote_string(&param)),
+                        vec![param],
+                    )
+                }
+            };
         if index > 0 {
             where_sql.push(filter.join.sql().to_string());
             where_display.push(filter.join.sql().to_string());
         }
         where_sql.push(condition_sql);
         where_display.push(condition_display);
-        if let Some(value) = param {
-            params.push(value);
-        }
+        params.extend(cond_params);
     }
 
     if !where_sql.is_empty() {
@@ -322,6 +396,85 @@ mod tests {
         let built = build_query(&s);
         assert_eq!(built.params, vec!["O'Hara\\x\n".to_string()]);
         assert!(built.display.contains("`nombre` = 'O''Hara\\\\x\\n'"), "{}", built.display);
+    }
+
+    #[test]
+    fn in_and_not_in_split_values_into_placeholders() {
+        let mut s = spec();
+        s.filters = vec![Filter {
+            column: "estado".into(),
+            operator: Operator::In,
+            value: "activo, , pausado, ".into(),
+            join: Join::And,
+        }];
+        let built = build_query(&s);
+        assert_eq!(
+            built.sql,
+            "SELECT * FROM `ventas`.`clientes` WHERE `estado` IN (?, ?) LIMIT 200"
+        );
+        assert_eq!(built.params, vec!["activo".to_string(), "pausado".to_string()]);
+        assert!(built.display.contains("`estado` IN ('activo', 'pausado')"), "{}", built.display);
+        s.filters[0].operator = Operator::NotIn;
+        let built = build_query(&s);
+        assert!(built.sql.contains("`estado` NOT IN (?, ?)"), "{}", built.sql);
+    }
+
+    #[test]
+    fn between_takes_two_parameters() {
+        let mut s = spec();
+        s.filters = vec![Filter {
+            column: "total".into(),
+            operator: Operator::Between,
+            value: "10, 20".into(),
+            join: Join::And,
+        }];
+        let built = build_query(&s);
+        assert_eq!(
+            built.sql,
+            "SELECT * FROM `ventas`.`clientes` WHERE `total` BETWEEN ? AND ? LIMIT 200"
+        );
+        assert_eq!(built.params, vec!["10".to_string(), "20".to_string()]);
+        assert_eq!(
+            built.display,
+            "SELECT * FROM `ventas`.`clientes` WHERE `total` BETWEEN '10' AND '20' LIMIT 200"
+        );
+        s.filters[0].operator = Operator::NotBetween;
+        let built = build_query(&s);
+        assert!(built.sql.contains("`total` NOT BETWEEN ? AND ?"), "{}", built.sql);
+    }
+
+    #[test]
+    fn not_like_and_regexp_render_correctly() {
+        let mut s = spec();
+        s.filters = vec![
+            Filter {
+                column: "nombre".into(),
+                operator: Operator::NotContains,
+                value: "a_b".into(),
+                join: Join::And,
+            },
+            Filter {
+                column: "correo".into(),
+                operator: Operator::Regexp,
+                value: "^ana".into(),
+                join: Join::And,
+            },
+            Filter {
+                column: "nota".into(),
+                operator: Operator::NotRegexp,
+                value: "tmp$".into(),
+                join: Join::Or,
+            },
+        ];
+        let built = build_query(&s);
+        assert_eq!(
+            built.sql,
+            "SELECT * FROM `ventas`.`clientes` WHERE `nombre` NOT LIKE ? AND `correo` REGEXP ? OR `nota` NOT REGEXP ? LIMIT 200"
+        );
+        assert_eq!(
+            built.params,
+            vec!["%a\\_b%".to_string(), "^ana".to_string(), "tmp$".to_string()]
+        );
     }
 
     #[test]

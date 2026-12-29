@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use gestor_core::{
     CellRef, ColumnData, ConnectionConfig, DataSet, DriverKind, Filter, Join, Operator, QuerySpec,
-    SortDir, build_query,
+    SortDir, build_query, split_values,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -237,6 +237,25 @@ impl BuilderState {
                     "Filtro {}: escribe un valor o usa «es nulo».",
                     index + 1
                 ));
+            }
+            match draft.operator {
+                Operator::In | Operator::NotIn => {
+                    if split_values(&draft.value).is_empty() {
+                        return Err(format!(
+                            "Filtro {}: escribe al menos un valor separado por comas.",
+                            index + 1
+                        ));
+                    }
+                }
+                Operator::Between | Operator::NotBetween => {
+                    if split_values(&draft.value).len() != 2 {
+                        return Err(format!(
+                            "Filtro {}: escribe dos valores separados por coma (mínimo y máximo).",
+                            index + 1
+                        ));
+                    }
+                }
+                _ => {}
             }
             filters.push(Filter {
                 column,
@@ -2947,7 +2966,7 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
                 let op_resp = qb_field(
                     ui,
                     &p,
-                    118.0,
+                    150.0,
                     &op_label,
                     false,
                     focused_op,
@@ -2960,12 +2979,17 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
 
                 let val_id = qb_value_id(index);
                 let val_enabled = row_enabled && draft.operator.needs_value();
+                let val_hint = match draft.operator {
+                    Operator::In | Operator::NotIn => "a, b, c",
+                    Operator::Between | Operator::NotBetween => "mín, máx",
+                    _ => "Valor",
+                };
                 let val_resp = ui.add_enabled(
                     val_enabled,
                     egui::TextEdit::singleline(&mut draft.value)
                         .id(val_id)
                         .desired_width(170.0)
-                        .hint_text("Valor")
+                        .hint_text(val_hint)
                         .font(font(12.0)),
                 );
                 if val_resp.clicked() {
@@ -5017,6 +5041,34 @@ mod full_frame_bench {
         );
         assert!(app.tabs[0].pending, "Ctrl+Enter applies the query");
         assert!(app.qb.focus, "builder keeps keyboard focus after applying");
+    }
+
+    #[test]
+    fn builder_validates_in_and_between_values() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx, make_tab(5, 3));
+        let cols = vec!["columna_0".to_string(), "columna_1".to_string()];
+        let set = |app: &mut App, op: Operator, value: &str| {
+            app.tabs[0].builder.filters = vec![FilterDraft {
+                column: Some("columna_0".into()),
+                operator: op,
+                value: value.into(),
+                join: Join::And,
+                enabled: true,
+                operator_confirmed: true,
+            }];
+        };
+        set(&mut app, Operator::In, "a, b");
+        let spec = app.tabs[0].builder.to_spec("db", "t", &cols).unwrap();
+        assert_eq!(spec.filters[0].operator, Operator::In);
+        set(&mut app, Operator::In, " , ,");
+        assert!(app.tabs[0].builder.to_spec("db", "t", &cols).is_err());
+        set(&mut app, Operator::Between, "10, 20");
+        assert!(app.tabs[0].builder.to_spec("db", "t", &cols).is_ok());
+        set(&mut app, Operator::Between, "10");
+        assert!(app.tabs[0].builder.to_spec("db", "t", &cols).is_err());
+        set(&mut app, Operator::Between, "10, 20, 30");
+        assert!(app.tabs[0].builder.to_spec("db", "t", &cols).is_err());
     }
 
     #[test]
