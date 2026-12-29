@@ -19,6 +19,15 @@ pub struct TableInfo {
     pub is_view: bool,
 }
 
+/// One cell write for a batch update (multi-cell editing).
+pub struct CellWrite {
+    pub row: usize,
+    pub col: usize,
+    pub column: String,
+    pub pk: Vec<(String, Option<String>)>,
+    pub value: Option<String>,
+}
+
 pub struct TableData {
     pub data: DataSet,
     pub elapsed_ms: u64,
@@ -53,6 +62,13 @@ pub enum Command {
         pk: Vec<(String, Option<String>)>,
         value: Option<String>,
     },
+    UpdateCells {
+        session: u64,
+        tab_id: u64,
+        database: String,
+        table: String,
+        updates: Vec<CellWrite>,
+    },
 }
 
 pub struct Event {
@@ -73,6 +89,10 @@ pub enum EventKind {
         col: usize,
         value: Option<String>,
         result: Result<(), String>,
+    },
+    CellsUpdated {
+        tab_id: u64,
+        results: Vec<(usize, usize, Option<String>, Result<(), String>)>,
     },
 }
 
@@ -104,7 +124,8 @@ fn worker(conn_id: u64, rx: Receiver<Command>, events: Sender<Event>, ctx: egui:
             Command::Connect { session, .. }
             | Command::LoadTables { session, .. }
             | Command::LoadTable { session, .. }
-            | Command::UpdateCell { session, .. } => *session,
+            | Command::UpdateCell { session, .. }
+            | Command::UpdateCells { session, .. } => *session,
         };
         let kind = match cmd {
             Command::Connect {
@@ -163,6 +184,30 @@ fn worker(conn_id: u64, rx: Receiver<Command>, events: Sender<Event>, ctx: egui:
                     value,
                     result,
                 }
+            }
+            Command::UpdateCells {
+                tab_id,
+                database,
+                table,
+                updates,
+                ..
+            } => {
+                let mut results = Vec::with_capacity(updates.len());
+                for update in updates {
+                    let result = match conn.as_mut() {
+                        Some(c) => update_cell(
+                            c,
+                            &database,
+                            &table,
+                            &update.column,
+                            &update.pk,
+                            update.value.as_deref(),
+                        ),
+                        None => Err("Sin conexión activa.".into()),
+                    };
+                    results.push((update.row, update.col, update.value, result));
+                }
+                EventKind::CellsUpdated { tab_id, results }
             }
         };
         let _ = events.send(Event {
