@@ -1111,20 +1111,26 @@ impl App {
             } else {
                 match sel {
                     TreeRow::Conn(id) => {
-                        if filtering {
-                            if self.filter_conn_has_matches(id, &needle) {
-                                self.filter_collapsed_conns.remove(&id);
+                        if matches!(self.conn_state.get(&id), Some(ConnState::Connected)) {
+                            if filtering {
+                                if self.filter_conn_has_matches(id, &needle) {
+                                    self.filter_collapsed_conns.remove(&id);
+                                }
+                            } else {
+                                let has_children = self
+                                    .trees
+                                    .get(&id)
+                                    .is_some_and(|t| !t.databases.is_empty());
+                                if has_children && !self.expanded_conns.contains(&id) {
+                                    self.expanded_conns.insert(id);
+                                }
                             }
-                        } else {
-                            let has_children =
-                                matches!(self.conn_state.get(&id), Some(ConnState::Connected))
-                                    && self
-                                        .trees
-                                        .get(&id)
-                                        .is_some_and(|t| !t.databases.is_empty());
-                            if has_children && !self.expanded_conns.contains(&id) {
-                                self.expanded_conns.insert(id);
-                            }
+                        } else if !matches!(
+                            self.conn_state.get(&id),
+                            Some(ConnState::Connecting)
+                        ) {
+                            // Right also connects an idle/failed connection.
+                            self.request_connect(id);
                         }
                     }
                     TreeRow::Db(id, database) => {
@@ -1133,19 +1139,13 @@ impl App {
                                 self.filter_collapsed_dbs.remove(&(id, database));
                             }
                         } else {
-                            let has_tables = self
-                                .trees
-                                .get(&id)
-                                .and_then(|t| t.tables.get(&database))
-                                .is_some_and(|r| r.as_ref().is_ok_and(|tables| !tables.is_empty()));
+                            // Right opens the database (and requests its tables).
                             let expanded = self
                                 .trees
                                 .get(&id)
                                 .is_some_and(|t| t.expanded_dbs.contains(&database));
-                            if has_tables && !expanded {
-                                if let Some(tree) = self.trees.get_mut(&id) {
-                                    tree.expanded_dbs.insert(database);
-                                }
+                            if !expanded {
+                                self.toggle_db(id, database);
                             }
                         }
                     }
@@ -5644,6 +5644,61 @@ mod full_frame_bench {
         );
         assert_eq!(app2.table_filter, "tabla_12");
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
+    fn right_arrow_connects_idle_connection_and_loads_db_tables() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        let (tx, rx) = channel();
+        app.workers.insert(1, tx);
+        app.passwords.insert(1, "secret".into());
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, k: Option<egui::Key>| {
+            let events = k
+                .map(|k| {
+                    vec![egui::Event::Key {
+                        key: k,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                })
+                .unwrap_or_default();
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            );
+        };
+        // Collapsed database with unknown tables: Right opens it and asks
+        // the worker for its table list.
+        app.trees.get_mut(&1).unwrap().expanded_dbs.clear();
+        app.trees.get_mut(&1).unwrap().tables.clear();
+        app.tree_sel = Some(TreeRow::Db(1, "bd_prueba".into()));
+        run(&ctx, &mut app, None);
+        run(&ctx, &mut app, Some(egui::Key::ArrowRight));
+        assert!(app.trees[&1].expanded_dbs.contains("bd_prueba"));
+        match rx.try_recv() {
+            Ok(db::Command::LoadTables { database, .. }) => {
+                assert_eq!(database, "bd_prueba")
+            }
+            _ => panic!("expected LoadTables command"),
+        }
+        // Idle connection: Right starts connecting (same as Enter).
+        app.conn_state.remove(&1);
+        app.tree_sel = Some(TreeRow::Conn(1));
+        run(&ctx, &mut app, None);
+        run(&ctx, &mut app, Some(egui::Key::ArrowRight));
+        assert!(matches!(
+            app.conn_state.get(&1),
+            Some(ConnState::Connecting)
+        ));
+        assert!(matches!(rx.try_recv(), Ok(db::Command::Connect { .. })));
     }
 
     #[test]
