@@ -334,10 +334,6 @@ struct GridCache {
     /// within its own group (pinned stays within pinned, unpinned within
     /// unpinned).
     reorder: Option<(usize, usize)>,
-    /// Multi-cell selection remembered across the first click of a double
-    /// click, so double clicking inside a multi selection edits it whole.
-    seed_selection: Option<Selection>,
-    seed_age: u16,
 }
 
 impl GridCache {
@@ -357,8 +353,6 @@ impl GridCache {
             pinned: HashSet::new(),
             pinned_count: 0,
             reorder: None,
-            seed_selection: None,
-            seed_age: 0,
         }
     }
 
@@ -370,8 +364,6 @@ impl GridCache {
         self.order.clear();
         self.resize = None;
         self.reorder = None;
-        self.seed_selection = None;
-        self.seed_age = 0;
     }
 }
 
@@ -4098,6 +4090,20 @@ fn begin_cell_edit(
     });
 }
 
+/// Columns that identify a row in the UPDATE: the primary key when it exists,
+/// otherwise every column (null-safe comparison in SQL, like DBeaver does for
+/// tables without a primary key; identical duplicate rows update together).
+fn row_identity_columns(data: &DataSet, pk_cols: &[String]) -> Vec<String> {
+    if pk_cols.is_empty() {
+        data.columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect()
+    } else {
+        pk_cols.to_vec()
+    }
+}
+
 /// Turns the editor contents into an UPDATE request, validating the value.
 fn commit_cell_edit(
     current: &CellEdit,
@@ -4128,23 +4134,24 @@ fn commit_cell_edit(
     let pk_cols = editable
         .as_ref()
         .map_err(|reason| format!("Edición deshabilitada: {reason}"))?;
-    let mut pk = Vec::with_capacity(pk_cols.len());
-    for name in pk_cols {
+    let identity = row_identity_columns(data, pk_cols);
+    let mut pk = Vec::with_capacity(identity.len());
+    for name in identity {
         let pk_col = data
             .columns()
             .iter()
-            .position(|c| c.name() == name)
-            .ok_or_else(|| format!("No se encontró la columna PK «{name}» en el resultado."))?;
+            .position(|c| c.name() == &name)
+            .ok_or_else(|| format!("No se encontró la columna «{name}» en el resultado."))?;
         let value = match data.cell(current.row, pk_col) {
             CellRef::Null => None,
             CellRef::Data(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
         };
-        if value.is_none() {
+        if value.is_none() && !pk_cols.is_empty() {
             return Err(format!(
                 "La columna PK «{name}» es NULL en esta fila; no se puede actualizar."
             ));
         }
-        pk.push((name.clone(), value));
+        pk.push((name, value));
     }
     ui.memory_mut(|m| m.surrender_focus(edit_id));
     let null = current.was_null && current.buffer.is_empty();
@@ -4206,24 +4213,6 @@ fn selected_cell_coords(
     out
 }
 
-fn selection_contains_visual(selection: Selection, row: usize, visual_col: usize) -> bool {
-    match selection {
-        Selection::Cells {
-            anchor_row,
-            anchor_col,
-            focus_row,
-            focus_col,
-        } => {
-            let (r0, r1) = (anchor_row.min(focus_row), anchor_row.max(focus_row));
-            let (c0, c1) = (anchor_col.min(focus_col), anchor_col.max(focus_col));
-            row >= r0 && row <= r1 && visual_col >= c0 && visual_col <= c1
-        }
-        Selection::Rows { anchor, focus } => {
-            let (r0, r1) = (anchor.min(focus), anchor.max(focus));
-            row >= r0 && row <= r1
-        }
-    }
-}
 
 /// Starts multi-cell editing for a multi-cell selection; false when the
 /// selection has zero or one cell (single-cell editing handles that).
@@ -4320,6 +4309,7 @@ fn handle_multi_edit_keys(
         let mut errors: Vec<String> = Vec::new();
         let mut updates: Vec<(bool, CellUpdate)> = Vec::new();
         let pk_cols = editable.as_ref().cloned().unwrap_or_default();
+        let identity_cols = row_identity_columns(data, &pk_cols);
         {
             let state = multi.as_ref().unwrap();
             for ed in &state.editors {
@@ -4340,11 +4330,11 @@ fn handle_multi_edit_keys(
                     errors.push(format!("fila {} · «{}»", ed.row + 1, column.name()));
                     continue;
                 }
-                let mut pk = Vec::with_capacity(pk_cols.len());
+                let mut pk = Vec::with_capacity(identity_cols.len());
                 let mut pk_ok = true;
-                for name in &pk_cols {
+                for name in &identity_cols {
                     let Some(pk_col) = data.columns().iter().position(|c| c.name() == name) else {
-                        errors.push(format!("no se encontró la PK «{name}»"));
+                        errors.push(format!("no se encontró la columna «{name}»"));
                         pk_ok = false;
                         break;
                     };
@@ -4354,7 +4344,7 @@ fn handle_multi_edit_keys(
                             Some(String::from_utf8_lossy(bytes).into_owned())
                         }
                     };
-                    if value.is_none() {
+                    if value.is_none() && !pk_cols.is_empty() {
                         errors.push(format!("fila {} · PK «{name}» es NULL", ed.row + 1));
                         pk_ok = false;
                         break;
@@ -4812,7 +4802,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                                     ui.memory_mut(|m| m.surrender_focus(edit_id));
                                 }
                                 *multi_edit = None;
-                                grid.seed_selection = None;
                             }
                         }
                     }
@@ -4856,7 +4845,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                     });
                     if !inside {
                         *multi_edit = None;
-                        grid.seed_selection = None;
                     }
                 }
             }
@@ -4900,39 +4888,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                         if !in_header {
                             if let Some(pos) = response.interact_pointer_pos() {
                                 let shift = ui.input(|i| i.modifiers.shift);
-                                if let Some(hit_sel) = hit(grid, pos) {
-                                    let (hr, hc) = match hit_sel {
-                                        Selection::Cells {
-                                            focus_row,
-                                            focus_col,
-                                            ..
-                                        } => (focus_row, focus_col),
-                                        Selection::Rows { focus, .. } => (focus, 0),
-                                    };
-                                    let keeps_seed = grid.seed_selection.is_some_and(|seed| {
-                                        selection_contains_visual(seed, hr, hc)
-                                    });
-                                    if !keeps_seed {
-                                        grid.seed_age = 0;
-                                        grid.seed_selection = if !shift {
-                                            selection.and_then(|old| {
-                                                let multi = selected_cell_coords(
-                                                    data,
-                                                    grid,
-                                                    Some(old),
-                                                )
-                                                .len()
-                                                    > 1;
-                                                (multi && selection_contains_visual(old, hr, hc))
-                                                    .then_some(old)
-                                            })
-                                        } else {
-                                            None
-                                        };
-                                    }
-                                } else {
-                                    grid.seed_selection = None;
-                                }
                                 *selection = clicked_selection(*selection, shift, hit(grid, pos));
                                 selection_changed = true;
                                 *grid_focus = true;
@@ -4972,7 +4927,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                             }
                         };
                         if updated != current {
-                            grid.seed_selection = None;
                             *selection = Some(updated);
                             selection_changed = true;
                         }
@@ -4994,42 +4948,18 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                         }) = hit(grid, pos)
                         {
                             *grid_focus = true;
-                            if !*pending {
-                                let seed = grid.seed_selection.take();
-                                let source = seed
-                                    .filter(|s| {
-                                        selection_contains_visual(*s, focus_row, focus_col)
-                                    })
-                                    .or_else(|| {
-                                        (*selection).filter(|s| {
-                                            selection_contains_visual(*s, focus_row, focus_col)
-                                        })
-                                    });
-                                let started = source.is_some_and(|sel| {
-                                    try_begin_multi_edit(
-                                        data,
-                                        grid,
-                                        Some(sel),
-                                        editable,
-                                        *pending_update,
-                                        edit,
-                                        multi_edit,
-                                        &mut outcome,
-                                    )
-                                });
-                                if !started
-                                    && let Some(&data_col) = grid.vis_order.get(focus_col)
-                                {
-                                    begin_cell_edit(
-                                        data,
-                                        focus_row,
-                                        data_col,
-                                        editable,
-                                        *pending_update,
-                                        edit,
-                                        &mut outcome,
-                                    );
-                                }
+                            if !*pending
+                                && let Some(&data_col) = grid.vis_order.get(focus_col)
+                            {
+                                begin_cell_edit(
+                                    data,
+                                    focus_row,
+                                    data_col,
+                                    editable,
+                                    *pending_update,
+                                    edit,
+                                    &mut outcome,
+                                );
                             }
                         }
                     }
@@ -5309,13 +5239,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             }
         });
     *scroll = out.state.clamped_offset();
-    if grid.seed_selection.is_some() {
-        grid.seed_age = grid.seed_age.saturating_add(1);
-        if grid.seed_age > 30 {
-            grid.seed_selection = None;
-            grid.seed_age = 0;
-        }
-    }
 
     if selection_changed && outcome.message.is_none() {
         outcome.message = selection_message(*selection, data.columns(), &grid.vis_order);
@@ -7165,6 +7088,73 @@ mod full_frame_bench {
         assert!(app.status.is_empty() || !app.status.contains("actualizadas"));
         assert!(rx.try_recv().is_err());
         run(&ctx, &mut app, key(egui::Key::Escape));
+    }
+
+    #[test]
+    fn no_pk_table_commits_using_every_column_as_identity() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(3, 3));
+        app.tabs[0].editable = Ok(vec![]);
+        app.tabs[0].grid_focus = true;
+        app.tabs[0].selection = Some(Selection::Cells {
+            anchor_row: 1,
+            anchor_col: 1,
+            focus_row: 1,
+            focus_col: 1,
+        });
+        let (tx, rx) = channel();
+        app.workers.insert(1, tx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            app.preprocess_input(&mut input);
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let key = |k: egui::Key| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, key(egui::Key::Enter));
+        assert!(app.tabs[0].edit.is_some(), "no-PK table is editable");
+        app.tabs[0].edit.as_mut().unwrap().buffer = "nuevo".into();
+        run(&ctx, &mut app, key(egui::Key::Enter));
+        match rx.try_recv() {
+            Ok(db::Command::UpdateCell {
+                column, pk, value, ..
+            }) => {
+                assert_eq!(column, "columna_1");
+                assert_eq!(value.as_deref(), Some("nuevo"));
+                assert_eq!(
+                    pk,
+                    vec![
+                        (
+                            "columna_0".to_string(),
+                            Some("valor 1-0 con texto".to_string())
+                        ),
+                        (
+                            "columna_1".to_string(),
+                            Some("valor 1-1 con texto".to_string())
+                        ),
+                        (
+                            "columna_2".to_string(),
+                            Some("valor 1-2 con texto".to_string())
+                        ),
+                    ],
+                    "all columns identify the row when there is no PK"
+                );
+            }
+            _ => panic!("expected UpdateCell command"),
+        }
     }
 
     #[test]

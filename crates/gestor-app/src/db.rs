@@ -263,29 +263,16 @@ fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-fn table_edit_mode(conn: &mut Conn, database: &str, table: &str) -> Result<Vec<String>, String> {
-    let kind: Option<String> = conn
-        .exec_first(
-            "SELECT TABLE_TYPE FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-            (database, table),
-        )
-        .map_err(|e| e.to_string())?;
-    if matches!(kind.as_deref(), Some("VIEW") | Some("SYSTEM VIEW")) {
-        return Err("es una vista: solo lectura".into());
-    }
-    let pk: Vec<String> = conn
-        .exec(
-            "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' \
-             ORDER BY ORDINAL_POSITION",
-            (database, table),
-        )
-        .map_err(|e| e.to_string())?;
-    if pk.is_empty() {
-        return Err("la tabla no tiene clave primaria (PK): solo lectura".into());
-    }
-    Ok(pk)
+/// Primary key columns, or empty when the table has none (editing then falls
+/// back to identifying the row by every column with null-safe comparisons).
+fn table_pk(conn: &mut Conn, database: &str, table: &str) -> Vec<String> {
+    conn.exec(
+        "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' \
+         ORDER BY ORDINAL_POSITION",
+        (database, table),
+    )
+    .unwrap_or_default()
 }
 
 fn value_param(value: Option<&str>) -> Value {
@@ -293,6 +280,28 @@ fn value_param(value: Option<&str>) -> Value {
         Some(text) => Value::Bytes(text.as_bytes().to_vec()),
         None => Value::NULL,
     }
+}
+
+/// UPDATE for one cell; identity columns compare with `<=>` so NULLs match
+/// (tables without PK use every column, updating identical duplicate rows).
+fn update_statement(
+    database: &str,
+    table: &str,
+    column: &str,
+    identity: &[(String, Option<String>)],
+) -> String {
+    let condition = identity
+        .iter()
+        .map(|(name, _)| format!("{} <=> ?", quote_ident(name)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "UPDATE {}.{} SET {} = ? WHERE {}",
+        quote_ident(database),
+        quote_ident(table),
+        quote_ident(column),
+        condition
+    )
 }
 
 fn update_cell(
@@ -303,21 +312,7 @@ fn update_cell(
     pk: &[(String, Option<String>)],
     value: Option<&str>,
 ) -> Result<(), String> {
-    if pk.is_empty() {
-        return Err("La tabla no tiene clave primaria (PK).".into());
-    }
-    let condition = pk
-        .iter()
-        .map(|(name, _)| format!("{} = ?", quote_ident(name)))
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    let sql = format!(
-        "UPDATE {}.{} SET {} = ? WHERE {} LIMIT 1",
-        quote_ident(database),
-        quote_ident(table),
-        quote_ident(column),
-        condition
-    );
+    let sql = update_statement(database, table, column, pk);
     let mut params: Vec<Value> = Vec::with_capacity(pk.len() + 1);
     params.push(value_param(value));
     for (_, original) in pk {
@@ -335,30 +330,34 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
     let started = Instant::now();
     // Read-only detection is advisory: a metadata failure never blocks the
     // table from opening, it only disables in-place editing.
-    let editable = table_edit_mode(conn, &spec.database, &spec.table);
+    let editable: Result<Vec<String>, String> = Ok(table_pk(conn, &spec.database, &spec.table));
     let built = build_query(spec);
     let params = Params::Positional(built.params.iter().cloned().map(Value::from).collect());
     let mut result = conn
         .exec_iter(built.sql.as_str(), params)
         .map_err(|e| e.to_string())?;
-    let metadata: Vec<(String, bool)> = {
+    let mut metadata: Vec<(String, bool)> = Vec::new();
+    let mut types: Vec<ColumnType> = Vec::new();
+    {
         let cols = result.columns();
-        cols.as_ref()
-            .iter()
-            .map(|col| {
-                (
-                    col.name_str().into_owned(),
-                    is_numeric_type(col.column_type()),
-                )
-            })
-            .collect()
-    };
+        for col in cols.as_ref() {
+            metadata.push((
+                col.name_str().into_owned(),
+                is_numeric_type(col.column_type()),
+            ));
+            types.push(col.column_type());
+        }
+    }
     let mut builder = DataSetBuilder::new(metadata);
     let mut buf = String::new();
     for row in result.by_ref() {
         let row = row.map_err(|e| e.to_string())?;
         for (column, value) in row.unwrap().iter().enumerate() {
-            push_value(&mut builder, &mut buf, column, value);
+            if types[column] == ColumnType::MYSQL_TYPE_BIT {
+                push_bit(&mut builder, column, value);
+            } else {
+                push_value(&mut builder, &mut buf, column, value);
+            }
         }
         builder.end_row();
     }
@@ -367,6 +366,27 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
         elapsed_ms: started.elapsed().as_millis() as u64,
         editable,
     })
+}
+
+/// BIT(n) arrives as raw big-endian bytes; show it as its unsigned decimal
+/// value (BIT(1) => 0/1) so the grid and editing round-trip cleanly.
+fn push_bit(builder: &mut DataSetBuilder, column: usize, value: &Value) {
+    match value {
+        Value::NULL => builder.push_null(column),
+        Value::Bytes(bytes) => {
+            let mut acc: u64 = 0;
+            for &byte in bytes {
+                acc = (acc << 8) | u64::from(byte);
+            }
+            builder.push_text(column, &acc.to_string());
+        }
+        Value::Int(n) => builder.push_text(column, &n.to_string()),
+        Value::UInt(n) => builder.push_text(column, &n.to_string()),
+        other => {
+            let mut buf = String::new();
+            push_value(builder, &mut buf, column, other);
+        }
+    }
 }
 
 fn push_value(builder: &mut DataSetBuilder, buf: &mut String, column: usize, value: &Value) {
@@ -432,5 +452,42 @@ fn is_numeric_type(column_type: ColumnType) -> bool {
             | ColumnType::MYSQL_TYPE_INT24
             | ColumnType::MYSQL_TYPE_YEAR
             | ColumnType::MYSQL_TYPE_NEWDECIMAL
+            | ColumnType::MYSQL_TYPE_BIT
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gestor_core::CellRef;
+
+    #[test]
+    fn bit_values_render_as_unsigned_decimal() {
+        let mut builder = DataSetBuilder::new(vec![("b".to_string(), true)]);
+        push_bit(&mut builder, 0, &Value::Bytes(vec![0x00]));
+        builder.end_row();
+        push_bit(&mut builder, 0, &Value::Bytes(vec![0x01]));
+        builder.end_row();
+        push_bit(&mut builder, 0, &Value::Bytes(vec![0x01, 0x04]));
+        builder.end_row();
+        push_bit(&mut builder, 0, &Value::NULL);
+        builder.end_row();
+        let data = builder.finish();
+        assert_eq!(data.cell(0, 0), CellRef::Data(b"0"));
+        assert_eq!(data.cell(1, 0), CellRef::Data(b"1"));
+        assert_eq!(data.cell(2, 0), CellRef::Data(b"260"));
+        assert_eq!(data.cell(3, 0), CellRef::Null);
+    }
+
+    #[test]
+    fn update_sql_uses_null_safe_identity_without_limit() {
+        let identity = [
+            ("id".to_string(), Some("1".to_string())),
+            ("b".to_string(), None),
+        ];
+        assert_eq!(
+            update_statement("db", "t", "col", &identity),
+            "UPDATE `db`.`t` SET `col` = ? WHERE `id` <=> ? AND `b` <=> ?"
+        );
+    }
 }
