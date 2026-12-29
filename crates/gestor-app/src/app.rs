@@ -4213,6 +4213,33 @@ fn selected_cell_coords(
 }
 
 
+/// Clipboard text for the selected cells: rows separated by newlines, cells
+/// by tabs, NULLs as empty fields.
+fn selected_cells_tsv(
+    data: &DataSet,
+    grid: &GridCache,
+    selection: Option<Selection>,
+) -> Option<String> {
+    let coords = selected_cell_coords(data, grid, selection);
+    if coords.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut last_row: Option<usize> = None;
+    for (row, col) in coords {
+        match last_row {
+            Some(prev) if prev != row => out.push('\n'),
+            Some(_) => out.push('\t'),
+            None => {}
+        }
+        if let CellRef::Data(bytes) = data.cell(row, col) {
+            out.push_str(&String::from_utf8_lossy(bytes));
+        }
+        last_row = Some(row);
+    }
+    Some(out)
+}
+
 /// Starts multi-cell editing for a multi-cell selection; false when the
 /// selection has zero or one cell (single-cell editing handles that).
 fn try_begin_multi_edit(
@@ -4731,6 +4758,17 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
         }
         handle_multi_edit_keys(ui, data, editable, multi_edit, pending_update, &mut outcome);
     }
+    let copy_shortcut = edit.is_none()
+        && multi_edit.is_none()
+        && *grid_focus
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+        });
+    if copy_shortcut && let Some(text) = selected_cells_tsv(data, grid, *selection) {
+        ui.ctx().copy_text(text);
+    }
 
     let row_count = data.row_count();
     let table_w = GRID_ROWNUM_W + grid.col_offsets.last().copied().unwrap_or(0.0);
@@ -4967,7 +5005,11 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             }
 
             if row_count > 0 {
-                let response = ui.interact(clip, interact_id, Sense::click_and_drag());
+                let body_rect = Rect::from_min_max(
+                    Pos2::new(clip.left(), clip.top() + GRID_HEADER_H),
+                    clip.max,
+                );
+                let response = ui.interact(body_rect, interact_id, Sense::click_and_drag());
                 let (pinned_x, pinned_right) =
                     pinned_gutter_edges(clip.left(), ui.pixels_per_point());
                 let hit = |grid: &GridCache, pos: Pos2| -> Option<Selection> {
@@ -5081,6 +5123,23 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                             }
                         }
                     }
+                }
+                if response.secondary_clicked() {
+                    *grid_focus = true;
+                }
+                if edit.is_none() && multi_edit.is_none() {
+                    let cell_text = selected_cells_tsv(data, grid, *selection);
+                    response.context_menu(|ui| {
+                        if ui
+                            .add_enabled(cell_text.is_some(), egui::Button::new("Copiar"))
+                            .clicked()
+                        {
+                            if let Some(text) = cell_text.clone() {
+                                ui.ctx().copy_text(text);
+                            }
+                            ui.close();
+                        }
+                    });
                 }
             }
 
@@ -6259,6 +6318,40 @@ mod pinned_gutter_tests {
                 focus_col: 0,
             }),
             "release keeps the whole-column selection"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_copies_selected_cells_as_tsv() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(4);
+        tab.grid_focus = true;
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 1,
+            focus_col: 1,
+        });
+        let _ = run_frame(&ctx, &mut tab, vec![]);
+        let out = run_frame(
+            &ctx,
+            &mut tab,
+            vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(text)
+                    if text == "v0-0\tv0-1\nv1-0\tv1-1"
+            )),
+            "Ctrl+C must copy selected cells as tab/newline separated text"
         );
     }
 
