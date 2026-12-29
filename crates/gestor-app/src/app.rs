@@ -310,29 +310,49 @@ impl BuilderState {
 /// Cached grid layout: column widths/offsets, header galleys and a bounded
 /// cache of laid-out cell text (visible cells never re-shape while scrolling).
 struct GridCache {
+    /// Widths and header galleys are indexed by data column index.
     widths: Vec<f32>,
-    col_offsets: Vec<f32>,
     header_galleys: Vec<Arc<Galley>>,
+    /// Cumulative visual column offsets (len = columns + 1); pinned columns
+    /// come first, then the scrollable ones.
+    col_offsets: Vec<f32>,
     char_w: f32,
     cells: HashMap<(u32, u32), Arc<Galley>>,
     order: VecDeque<(u32, u32)>,
     /// Column widths chosen by the user (by column name); survive re-queries.
     custom: HashMap<String, f32>,
-    /// Active header-edge resize: (column, press x, starting width).
+    /// Active header-edge resize: (data column, press x, starting width).
     resize: Option<(usize, f32, f32)>,
+    /// Visual order by column name: pinned columns first, then unpinned.
+    visual_names: Vec<String>,
+    /// Visual position to data column index and its inverse.
+    vis_order: Vec<usize>,
+    col_pos: Vec<usize>,
+    pinned: HashSet<String>,
+    pinned_count: usize,
+    /// Active Ctrl+drag column reorder: source visual column and drop slot
+    /// within its own group (pinned stays within pinned, unpinned within
+    /// unpinned).
+    reorder: Option<(usize, usize)>,
 }
 
 impl GridCache {
     fn new() -> Self {
         Self {
             widths: Vec::new(),
-            col_offsets: Vec::new(),
             header_galleys: Vec::new(),
+            col_offsets: Vec::new(),
             char_w: 7.0,
             cells: HashMap::new(),
             order: VecDeque::new(),
             custom: HashMap::new(),
             resize: None,
+            visual_names: Vec::new(),
+            vis_order: Vec::new(),
+            col_pos: Vec::new(),
+            pinned: HashSet::new(),
+            pinned_count: 0,
+            reorder: None,
         }
     }
 
@@ -343,6 +363,7 @@ impl GridCache {
         self.cells.clear();
         self.order.clear();
         self.resize = None;
+        self.reorder = None;
     }
 }
 
@@ -3675,6 +3696,7 @@ fn visible_rows(viewport: Rect, body_top: f32, row_count: usize) -> (usize, usiz
 
 /// Column range that intersects the viewport. Column offsets are monotonic, so
 /// both ends are a binary search: wide tables never touch off-screen columns.
+#[cfg(test)]
 fn visible_columns(col_offsets: &[f32], viewport: Rect) -> (usize, usize) {
     if col_offsets.len() < 2 {
         return (0, 0);
@@ -3703,14 +3725,128 @@ fn col_index_at(col_offsets: &[f32], x: f32) -> Option<usize> {
     (index < count).then_some(index)
 }
 
+/// Normalizes the visual order against the current data columns: drops names
+/// that disappeared, appends new ones, keeps pinned columns as a prefix and
+/// rebuilds the visual mapping and cumulative offsets.
+fn normalize_visual(grid: &mut GridCache, data: &DataSet) {
+    let columns = data.columns();
+    let has = |name: &str| columns.iter().any(|c| c.name() == name);
+    grid.pinned.retain(|name| has(name));
+    let mut names: Vec<String> = grid
+        .visual_names
+        .iter()
+        .filter(|name| has(name))
+        .cloned()
+        .collect();
+    for column in columns {
+        if !names.iter().any(|name| name == column.name()) {
+            names.push(column.name().to_string());
+        }
+    }
+    let (pinned, unpinned): (Vec<String>, Vec<String>) = names
+        .into_iter()
+        .partition(|name| grid.pinned.contains(name));
+    grid.visual_names = pinned.into_iter().chain(unpinned).collect();
+    rebuild_visual(grid, data);
+}
+
+fn rebuild_visual(grid: &mut GridCache, data: &DataSet) {
+    let columns = data.columns();
+    let mut vis_order: Vec<usize> = grid
+        .visual_names
+        .iter()
+        .filter_map(|name| columns.iter().position(|c| c.name() == name))
+        .collect();
+    if vis_order.len() != columns.len() {
+        grid.visual_names = columns.iter().map(|c| c.name().to_string()).collect();
+        vis_order = (0..columns.len()).collect();
+    }
+    grid.col_pos = vec![0; columns.len()];
+    for (v, &c) in vis_order.iter().enumerate() {
+        grid.col_pos[c] = v;
+    }
+    grid.vis_order = vis_order;
+    grid.pinned_count = grid
+        .visual_names
+        .iter()
+        .take_while(|name| grid.pinned.contains(*name))
+        .count();
+    let mut offsets = Vec::with_capacity(columns.len() + 1);
+    offsets.push(0.0);
+    let mut x = 0.0;
+    for &c in &grid.vis_order {
+        x += grid.widths.get(c).copied().unwrap_or(0.0);
+        offsets.push(x);
+    }
+    grid.col_offsets = offsets;
+}
+
+fn grid_pin_column(grid: &mut GridCache, data: &DataSet, name: &str) {
+    if grid.pinned.contains(name) {
+        return;
+    }
+    grid.pinned.insert(name.to_string());
+    grid.visual_names.retain(|n| n != name);
+    grid.visual_names.push(name.to_string());
+    normalize_visual(grid, data);
+}
+
+fn grid_unpin_column(grid: &mut GridCache, data: &DataSet, name: &str) {
+    if !grid.pinned.remove(name) {
+        return;
+    }
+    grid.visual_names.retain(|n| n != name);
+    let pinned_n = grid
+        .visual_names
+        .iter()
+        .filter(|n| grid.pinned.contains(*n))
+        .count();
+    let pos = pinned_n.min(grid.visual_names.len());
+    grid.visual_names.insert(pos, name.to_string());
+    normalize_visual(grid, data);
+}
+
+/// Moves one column within its own group (pinned or unpinned). Crossing the
+/// pinned boundary is not allowed. Returns true when the order changed.
+fn grid_move_column(grid: &mut GridCache, data: &DataSet, name: &str, target_slot: usize) -> bool {
+    let is_pinned = grid.pinned.contains(name);
+    let group_start = if is_pinned { 0 } else { grid.pinned_count };
+    let group_end = if is_pinned {
+        grid.pinned_count
+    } else {
+        grid.visual_names.len()
+    };
+    let Some(pos) = grid.visual_names.iter().position(|n| n == name) else {
+        return false;
+    };
+    if pos < group_start || pos >= group_end {
+        return false;
+    }
+    let mut group: Vec<String> = grid.visual_names[group_start..group_end].to_vec();
+    let from = pos - group_start;
+    let before = group.clone();
+    group.remove(from);
+    let slot = target_slot.min(group.len());
+    group.insert(slot, name.to_string());
+    if group == before {
+        return false;
+    }
+    for (dst, src) in grid.visual_names[group_start..group_end]
+        .iter_mut()
+        .zip(group)
+    {
+        *dst = src;
+    }
+    rebuild_visual(grid, data);
+    true
+}
+
 fn prepare_grid_layout(ui: &Ui, data: &DataSet, cache: &mut GridCache) {
     let header_font = bold_font(11.5);
     let char_w = mono_char_width(ui);
     let sample_rows = data.row_count().min(WIDTH_SAMPLE_ROWS);
     let mut widths = Vec::with_capacity(data.columns().len());
-    let mut offsets = Vec::with_capacity(data.columns().len() + 1);
     let mut header_galleys = Vec::with_capacity(data.columns().len());
-    let mut x = 0.0;
     for column in data.columns().iter() {
         // Sizing samples a bounded number of rows: a million-row table must
         // not pay an O(rows) pass just to open.
@@ -3725,17 +3861,14 @@ fn prepare_grid_layout(ui: &Ui, data: &DataSet, cache: &mut GridCache) {
         let auto = (header_w.max(max_chars as f32 * char_w) + 18.0).clamp(84.0, 360.0);
         let width = cache.custom.get(column.name()).copied().unwrap_or(auto);
         widths.push(width);
-        offsets.push(x);
-        x += width;
         header_galleys.push(layout_header_galley(ui.painter(), column.name(), width));
     }
-    offsets.push(x);
     cache.widths = widths;
-    cache.col_offsets = offsets;
     cache.header_galleys = header_galleys;
     cache.char_w = char_w;
     cache.cells.clear();
     cache.order.clear();
+    normalize_visual(cache, data);
 }
 
 /// Header galley clipped to the column width (used on layout and resize).
@@ -3923,6 +4056,79 @@ fn commit_cell_edit(
 }
 
 /// Paints the grid for the active tab and reports messages/actions for it.
+fn grid_col_width(grid: &GridCache, v: usize) -> f32 {
+    grid.vis_order
+        .get(v)
+        .and_then(|&c| grid.widths.get(c))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+fn grid_col_x(grid: &GridCache, v: usize, origin: Pos2, pinned_right: f32) -> f32 {
+    if v < grid.pinned_count {
+        pinned_right + grid.col_offsets.get(v).copied().unwrap_or(0.0)
+    } else {
+        origin.x + GRID_ROWNUM_W + grid.col_offsets.get(v).copied().unwrap_or(0.0)
+    }
+}
+
+/// Visual column under screen x, honoring the frozen pane split.
+fn grid_col_at(
+    grid: &GridCache,
+    pos: Pos2,
+    origin: Pos2,
+    pinned_right: f32,
+    clip: Rect,
+) -> Option<usize> {
+    let n = grid.vis_order.len();
+    let pinned_w = grid
+        .col_offsets
+        .get(grid.pinned_count)
+        .copied()
+        .unwrap_or(0.0);
+    let pane_left = pinned_right + pinned_w;
+    if pos.x < pinned_right || pos.x > clip.right() {
+        return None;
+    }
+    if pos.x < pane_left {
+        col_index_at(&grid.col_offsets, pos.x - pinned_right)
+            .filter(|v| *v < grid.pinned_count)
+    } else {
+        let v = col_index_at(&grid.col_offsets, pos.x - origin.x - GRID_ROWNUM_W)?;
+        (v >= grid.pinned_count && v < n).then_some(v)
+    }
+}
+
+/// Insertion slot (within its own group) for a dragged header at `pos`.
+fn reorder_slot(grid: &GridCache, src: usize, pos: Pos2, origin: Pos2, pinned_right: f32) -> usize {
+    let is_pinned = src < grid.pinned_count;
+    let gs = if is_pinned { 0 } else { grid.pinned_count };
+    let ge = if is_pinned {
+        grid.pinned_count
+    } else {
+        grid.vis_order.len()
+    };
+    let mut slot = 0;
+    for v in gs..ge {
+        if v == src {
+            continue;
+        }
+        let cx = grid_col_x(grid, v, origin, pinned_right) + grid_col_width(grid, v) * 0.5;
+        if cx < pos.x {
+            slot += 1;
+        }
+    }
+    slot
+}
+
+#[derive(Clone, Copy)]
+enum HeaderMenu {
+    Pin,
+    Unpin,
+    SortAsc,
+    SortDesc,
+}
+
 fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     let TableTab {
         id,
@@ -3945,13 +4151,15 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     };
     if grid.widths.len() != data.columns().len() {
         prepare_grid_layout(ui, data, grid);
+    } else if grid.vis_order.len() != data.columns().len() {
+        normalize_visual(grid, data);
     }
     let sort = builder
         .order_column
         .as_ref()
         .and_then(|name| data.columns().iter().position(|c| c.name() == name))
         .map(|col| (col, builder.order_dir));
-    let edit_id = egui::Id::new(("grid-edit", id));
+    let edit_id = egui::Id::unique(("grid-edit", id));
     if edit.is_none() && ui.ctx().memory(|m| m.focused()) == Some(edit_id) {
         ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
     }
@@ -3986,11 +4194,12 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             focus_col,
             ..
         }) = *selection
+            && let Some(&data_col) = grid.vis_order.get(focus_col)
         {
             begin_cell_edit(
                 data,
                 focus_row,
-                focus_col,
+                data_col,
                 editable,
                 *pending_update,
                 edit,
@@ -4018,9 +4227,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     let interact_id = ui.scope_id().with(("grid-interact", id));
     let mut selection_changed = false;
 
-    // Wheel scrolling is applied here instead of by ScrollArea: egui's WheelState
-    // smooths every discrete wheel notch over ~0.1 s, which feels laggy on a data
-    // grid. Move the offset in the same frame and keep ScrollArea's wheel off.
+    // Wheel scrolling is applied here instead of by ScrollArea.
     let content_size = Vec2::new(total_w, total_h.max(GRID_HEADER_H + 24.0));
     let max_offset = Vec2::new(
         (content_size.x - grid_rect.width()).max(0.0),
@@ -4029,21 +4236,14 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     if ui.rect_contains_pointer(grid_rect) {
         let wheel = grid_wheel_delta(ui, grid_rect.height());
         if wheel != Vec2::ZERO {
-            // Clamp here: feeding an out-of-range offset to ScrollArea would trip
-            // its rubber-band spring and coast back into the content (bounce).
             let next = *scroll - wheel;
             *scroll = Vec2::new(
                 next.x.clamp(0.0, max_offset.x),
                 next.y.clamp(0.0, max_offset.y),
             );
         }
-        // egui still smooths wheel notches into smooth_scroll_delta; the grid does
-        // not consume it, so drop it to keep other scroll areas from picking it up.
         ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
     }
-    // Vertical scroll snaps to whole rows regardless of how it moved (wheel,
-    // scrollbar drag, clamped offset): the grid is a fixed table of row slots
-    // and scrolling only swaps which data rows fill them.
     scroll.x = scroll.x.clamp(0.0, max_offset.x);
     scroll.y = ((scroll.y / GRID_ROW_H).round() * GRID_ROW_H).clamp(0.0, max_offset.y);
 
@@ -4060,9 +4260,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                 ui.allocate_space(Vec2::new(total_w, total_h.max(GRID_HEADER_H + 24.0)));
             let origin = content.min;
             let clip = ui.clip_rect();
-
-            // Header interactions: drag the right edge to resize a column,
-            // click its triangle to sort. Only the triangle of a header sorts.
             let ppp = ui.pixels_per_point();
             let header_strip = Rect::from_min_max(
                 Pos2::new(clip.left(), clip.top()),
@@ -4071,26 +4268,37 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             let pointer = ui.input(|i| i.pointer.latest_pos());
             let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
             let primary_down = ui.input(|i| i.pointer.primary_down());
+            let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
             let pinned_right_h = pinned_gutter_edges(clip.left(), ppp).1;
-            if let Some((col, start_x, start_w)) = grid.resize {
+            let n_cols = data.columns().len();
+            let pinned_count = grid.pinned_count.min(n_cols);
+            let pinned_w = grid
+                .col_offsets
+                .get(pinned_count)
+                .copied()
+                .unwrap_or(0.0);
+            let pane_left = pinned_right_h + pinned_w;
+
+            // Active resize drag.
+            if let Some((data_col, start_x, start_w)) = grid.resize {
                 if primary_down {
                     if let Some(pos) = pointer {
-                        let new_w = (start_w + (pos.x - start_x)).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
-                        if col < grid.widths.len() && (new_w - grid.widths[col]).abs() > 0.01 {
-                            grid.widths[col] = new_w;
-                            let mut x = grid.col_offsets[col];
-                            for i in col..grid.widths.len() {
-                                grid.col_offsets[i] = x;
-                                x += grid.widths[i];
-                            }
-                            grid.col_offsets[grid.widths.len()] = x;
-                            if let Some(name) = data.columns().get(col).map(|c| c.name().to_string()) {
+                        let new_w =
+                            (start_w + (pos.x - start_x)).clamp(MIN_COL_WIDTH, MAX_COL_WIDTH);
+                        if data_col < grid.widths.len()
+                            && (new_w - grid.widths[data_col]).abs() > 0.01
+                        {
+                            grid.widths[data_col] = new_w;
+                            rebuild_visual(grid, data);
+                            if let Some(name) =
+                                data.columns().get(data_col).map(|c| c.name().to_string())
+                            {
                                 grid.custom.insert(name, new_w);
                             }
-                            if let Some(galley) = grid.header_galleys.get_mut(col) {
+                            if let Some(galley) = grid.header_galleys.get_mut(data_col) {
                                 *galley = layout_header_galley(
                                     ui.painter(),
-                                    data.columns()[col].name(),
+                                    data.columns()[data_col].name(),
                                     new_w,
                                 );
                             }
@@ -4103,45 +4311,66 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                     grid.resize = None;
                 }
             }
-            let (h_first, h_last) = visible_columns(&grid.col_offsets, viewport);
-            if let Some(pos) = pointer {
-                if grid.resize.is_none() && header_strip.contains(pos) && pos.x >= pinned_right_h {
-                    let mut hit_grip: Option<usize> = None;
-                    let mut hit_sort: Option<usize> = None;
-                    for col in h_first..h_last {
-                        let right =
-                            origin.x + GRID_ROWNUM_W + grid.col_offsets[col] + grid.widths[col];
-                        if (pos.x - right).abs() <= 3.5 {
-                            hit_grip = Some(col);
-                            break;
-                        }
-                        if pos.x >= right - 20.0 && pos.x <= right - 4.0 {
-                            hit_sort = Some(col);
-                        }
+            // Active Ctrl+drag reorder: track pointer into a slot inside the
+            // source's own group; on release apply the move.
+            if let Some((src, _)) = grid.reorder {
+                if primary_down {
+                    if let Some(pos) = pointer {
+                        let slot = reorder_slot(grid, src, pos, origin, pinned_right_h);
+                        grid.reorder = Some((src, slot));
                     }
-                    if hit_grip.is_some() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    } else if hit_sort.is_some() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if primary_pressed {
-                        if let Some(col) = hit_grip {
-                            if col < grid.widths.len() {
-                                grid.resize = Some((col, pos.x, grid.widths[col]));
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if let Some((src, slot)) = grid.reorder.take() {
+                    if let Some(&data_col) = grid.vis_order.get(src) {
+                        if let Some(name) =
+                            data.columns().get(data_col).map(|c| c.name().to_string())
+                        {
+                            if grid_move_column(grid, data, &name, slot) {
+                                *selection = None;
+                                *edit = None;
+                                ui.memory_mut(|m| m.surrender_focus(edit_id));
                             }
-                        } else if let Some(col) = hit_sort {
-                            if !*pending && !*pending_update {
-                                if let Some(name) =
-                                    data.columns().get(col).map(|c| c.name().to_string())
-                                {
-                                    apply_header_sort(builder, &name);
-                                    if edit.is_some() {
-                                        *edit = None;
-                                        ui.memory_mut(|m| m.surrender_focus(edit_id));
-                                    }
-                                    outcome.apply_query = true;
+                        }
+                    }
+                }
+            }
+            // Header hover / primary press: resize grip, sort badge, Ctrl+drag.
+            if grid.resize.is_none() && grid.reorder.is_none() {
+                if let Some(pos) = pointer {
+                    if header_strip.contains(pos) && pos.x >= pinned_right_h {
+                        if let Some(v) = grid_col_at(grid, pos, origin, pinned_right_h, clip) {
+                            let x = grid_col_x(grid, v, origin, pinned_right_h);
+                            let right = x + grid_col_width(grid, v);
+                            let data_col = grid.vis_order[v];
+                            let on_grip = (pos.x - right).abs() <= 3.5;
+                            let on_sort = pos.x >= right - 21.0 && pos.x <= right - 5.0;
+                            if on_grip {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                if primary_pressed && data_col < grid.widths.len() {
+                                    grid.resize = Some((data_col, pos.x, grid.widths[data_col]));
                                 }
+                            } else if on_sort {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                if primary_pressed && !*pending && !*pending_update {
+                                    if let Some(name) =
+                                        data.columns().get(data_col).map(|c| c.name().to_string())
+                                    {
+                                        apply_header_sort(builder, &name);
+                                        if edit.is_some() {
+                                            *edit = None;
+                                            ui.memory_mut(|m| m.surrender_focus(edit_id));
+                                        }
+                                        outcome.apply_query = true;
+                                    }
+                                }
+                            } else if primary_pressed
+                                && ctrl_held
+                                && !*pending
+                                && !*pending_update
+                            {
+                                let slot = reorder_slot(grid, v, pos, origin, pinned_right_h);
+                                grid.reorder = Some((v, slot));
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                             }
                         }
                     }
@@ -4151,15 +4380,17 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             if edit.is_some() && primary_pressed {
                 if let Some(pos) = pointer {
                     let inside = edit.as_ref().is_some_and(|current| {
-                        current.col < grid.widths.len() && {
-                            let x = origin.x + GRID_ROWNUM_W + grid.col_offsets[current.col];
-                            let y = origin.y + GRID_HEADER_H + current.row as f32 * GRID_ROW_H;
-                            Rect::from_min_size(
-                                Pos2::new(x, y),
-                                Vec2::new(grid.widths[current.col], GRID_ROW_H),
-                            )
-                            .contains(pos)
+                        if current.col >= grid.widths.len() {
+                            return false;
                         }
+                        let v = grid.col_pos.get(current.col).copied().unwrap_or(0);
+                        let x = grid_col_x(grid, v, origin, pinned_right_h);
+                        let y = origin.y + GRID_HEADER_H + current.row as f32 * GRID_ROW_H;
+                        Rect::from_min_size(
+                            Pos2::new(x, y),
+                            Vec2::new(grid.widths[current.col], GRID_ROW_H),
+                        )
+                        .contains(pos)
                     });
                     if !inside {
                         *edit = None;
@@ -4174,7 +4405,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                     pinned_gutter_edges(clip.left(), ui.pixels_per_point());
                 let hit = |pos: Pos2| -> Option<Selection> {
                     let body_top = origin.y + GRID_HEADER_H;
-                    if pos.y < body_top || pos.x < pinned_x || pos.x > origin.x + table_w {
+                    if pos.y < body_top || pos.x < pinned_x {
                         return None;
                     }
                     let row = ((pos.y - body_top) / GRID_ROW_H).floor() as usize;
@@ -4187,7 +4418,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                             focus: row,
                         });
                     }
-                    let col = col_index_at(&grid.col_offsets, pos.x - origin.x - GRID_ROWNUM_W)?;
+                    let col = grid_col_at(grid, pos, origin, pinned_right_h, clip)?;
                     Some(Selection::Cells {
                         anchor_row: row,
                         anchor_col: col,
@@ -4196,10 +4427,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                     })
                 };
 
-                // Selection follows the pointer from the press frame on: no release
-                // wait and no egui drag-distance threshold. Pressing selects the cell
-                // or row under the cursor; every later frame while the primary button
-                // stays down extends the range from that anchor.
                 let (primary_down, primary_pressed) = ui.input(|i| {
                     (i.pointer.primary_down(), i.pointer.primary_pressed())
                 });
@@ -4221,13 +4448,21 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                         let updated = match current {
                             Selection::Rows { anchor, .. } => Selection::Rows { anchor, focus: row },
                             Selection::Cells { anchor_row, anchor_col, .. } => {
-                                let col_count = grid.col_offsets.len().saturating_sub(1);
-                                let local_x = pos.x - origin.x - GRID_ROWNUM_W;
-                                let col = grid
-                                    .col_offsets
-                                    .partition_point(|&offset| offset <= local_x)
-                                    .saturating_sub(1)
-                                    .min(col_count.saturating_sub(1));
+                                let col = if n_cols == 0 {
+                                    0
+                                } else if pos.x < pane_left && pinned_count > 0 {
+                                    let local = (pos.x - pinned_right).max(0.0);
+                                    col_index_at(&grid.col_offsets, local)
+                                        .unwrap_or(pinned_count - 1)
+                                        .min(pinned_count - 1)
+                                } else {
+                                    let local_x = pos.x - origin.x - GRID_ROWNUM_W;
+                                    let raw = grid
+                                        .col_offsets
+                                        .partition_point(|&offset| offset <= local_x)
+                                        .saturating_sub(1);
+                                    raw.max(pinned_count).min(n_cols - 1)
+                                };
                                 Selection::Cells {
                                     anchor_row,
                                     anchor_col,
@@ -4258,11 +4493,13 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                         }) = hit(pos)
                         {
                             *grid_focus = true;
-                            if !*pending {
+                            if !*pending
+                                && let Some(&data_col) = grid.vis_order.get(focus_col)
+                            {
                                 begin_cell_edit(
                                     data,
                                     focus_row,
-                                    focus_col,
+                                    data_col,
                                     editable,
                                     *pending_update,
                                     edit,
@@ -4274,6 +4511,137 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                 }
             }
 
+            // Visible visual columns for header context menus.
+            let mut visible_v: Vec<usize> = (0..pinned_count).collect();
+            if pinned_count < n_cols {
+                let x_min = (pane_left - origin.x - GRID_ROWNUM_W).max(0.0);
+                let x_max = (clip.right() - origin.x - GRID_ROWNUM_W).max(0.0);
+                let first = grid
+                    .col_offsets
+                    .partition_point(|&o| o <= x_min)
+                    .saturating_sub(1)
+                    .max(pinned_count);
+                let last = grid
+                    .col_offsets
+                    .partition_point(|&o| o < x_max)
+                    .clamp(pinned_count, n_cols);
+                visible_v.extend(first.min(last)..last);
+            }
+            // Header context menu (registered after the body so it wins the
+            // secondary click): Fijar/Desfijar + sort actions.
+            if grid.reorder.is_none() {
+                let mut menu_action: Option<(HeaderMenu, usize)> = None;
+                for &v in &visible_v {
+                    let data_col = grid.vis_order[v];
+                    let x = grid_col_x(grid, v, origin, pinned_right_h);
+                    let w = grid_col_width(grid, v);
+                    let rect = Rect::from_min_max(
+                        Pos2::new(x, clip.top()),
+                        Pos2::new(x + w, clip.top() + GRID_HEADER_H),
+                    );
+                    let rect = rect.intersect(clip_pane(
+                        if v < pinned_count {
+                            pinned_right_h
+                        } else {
+                            pane_left
+                        },
+                        if v < pinned_count {
+                            pane_left
+                        } else {
+                            clip.right()
+                        },
+                        clip,
+                    ));
+                    if rect.width() < 2.0 || rect.height() < 2.0 {
+                        continue;
+                    }
+                    let is_pinned = grid.pinned.contains(data.columns()[data_col].name());
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::unique(("grid-hdr-menu", id, data_col)),
+                        Sense::click(),
+                    );
+                    resp.context_menu(|ui| {
+                        let label = if is_pinned {
+                            "Desfijar columna"
+                        } else {
+                            "Fijar columna"
+                        };
+                        if ui.button(label).clicked() {
+                            menu_action = Some((
+                                if is_pinned {
+                                    HeaderMenu::Unpin
+                                } else {
+                                    HeaderMenu::Pin
+                                },
+                                data_col,
+                            ));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Ordenar ascendente").clicked() {
+                            menu_action = Some((HeaderMenu::SortAsc, data_col));
+                            ui.close();
+                        }
+                        if ui.button("Ordenar descendente").clicked() {
+                            menu_action = Some((HeaderMenu::SortDesc, data_col));
+                            ui.close();
+                        }
+                    });
+                }
+                if let Some((action, data_col)) = menu_action {
+                    if let Some(name) = data.columns().get(data_col).map(|c| c.name().to_string())
+                    {
+                        match action {
+                            HeaderMenu::Pin => {
+                                grid_pin_column(grid, data, &name);
+                                *selection = None;
+                                *edit = None;
+                                ui.memory_mut(|m| m.surrender_focus(edit_id));
+                            }
+                            HeaderMenu::Unpin => {
+                                grid_unpin_column(grid, data, &name);
+                                *selection = None;
+                                *edit = None;
+                                ui.memory_mut(|m| m.surrender_focus(edit_id));
+                            }
+                            HeaderMenu::SortAsc => {
+                                if !*pending && !*pending_update {
+                                    builder.order_column = Some(name);
+                                    builder.order_dir = SortDir::Asc;
+                                    outcome.apply_query = true;
+                                }
+                            }
+                            HeaderMenu::SortDesc => {
+                                if !*pending && !*pending_update {
+                                    builder.order_column = Some(name);
+                                    builder.order_dir = SortDir::Desc;
+                                    outcome.apply_query = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drop indicator geometry handed to the painter.
+            let reorder_view = grid.reorder.map(|(src, slot)| {
+                let is_pinned = src < grid.pinned_count;
+                let gs = if is_pinned { 0 } else { grid.pinned_count };
+                let ge = if is_pinned {
+                    grid.pinned_count
+                } else {
+                    grid.vis_order.len()
+                };
+                let others: Vec<usize> = (gs..ge).filter(|v| *v != src).collect();
+                let line_x = match others.get(slot) {
+                    Some(&v) => Some(grid_col_x(grid, v, origin, pinned_right_h)),
+                    None => others.last().map(|&v| {
+                        grid_col_x(grid, v, origin, pinned_right_h) + grid_col_width(grid, v)
+                    }),
+                };
+                (src, line_x)
+            });
             paint_grid_content(
                 ui,
                 origin,
@@ -4284,22 +4652,32 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                 table_w,
                 total_w,
                 sort,
+                reorder_view,
             );
             if let Some(current) = edit.as_mut() {
                 if current.col < grid.widths.len() && current.row < data.row_count() {
-                    let x = origin.x + GRID_ROWNUM_W + grid.col_offsets[current.col];
+                    let vpos = grid.col_pos.get(current.col).copied().unwrap_or(0);
+                    let x = grid_col_x(grid, vpos, origin, pinned_right_h);
                     let y = origin.y + GRID_HEADER_H + current.row as f32 * GRID_ROW_H;
                     let rect = Rect::from_min_size(
                         Pos2::new(x, y),
                         Vec2::new(grid.widths[current.col].max(48.0), GRID_ROW_H),
                     );
-                    if rect.intersects(clip) && y >= clip.top() + GRID_HEADER_H {
+                    let in_pane = if vpos < pinned_count {
+                        rect.min.x >= pinned_right_h && rect.max.x <= pane_left + 0.5
+                    } else {
+                        rect.min.x >= pane_left - 0.5 && rect.min.x < clip.right()
+                    };
+                    if rect.intersects(clip)
+                        && y >= clip.top() + GRID_HEADER_H
+                        && in_pane
+                    {
                         let resp = ui.put(
                             rect,
                             egui::TextEdit::singleline(&mut current.buffer)
                                 .id(edit_id)
                                 .font(mono(12.0))
-                                .vertical_align(egui::Align::Center)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .frame(
                                     egui::Frame::NONE
                                         .fill(Color32::WHITE)
@@ -4317,10 +4695,11 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     *scroll = out.state.clamped_offset();
 
     if selection_changed && outcome.message.is_none() {
-        outcome.message = selection_message(*selection, data.columns());
+        outcome.message = selection_message(*selection, data.columns(), &grid.vis_order);
     }
     outcome
 }
+
 
 /// Mouse-wheel delta in content space (positive = content moves down/right), read
 /// straight from this frame's raw events: line notches jump `WHEEL_SCROLL_STEP`
@@ -4388,20 +4767,25 @@ fn clicked_selection(
     }
 }
 
-fn selection_message(selection: Option<Selection>, columns: &[ColumnData]) -> Option<String> {
+fn selection_message(
+    selection: Option<Selection>,
+    columns: &[ColumnData],
+    vis_order: &[usize],
+) -> Option<String> {
     match selection {
         Some(Selection::Cells {
             focus_row,
             focus_col,
             ..
         }) => {
-            let name = columns
+            let name = vis_order
                 .get(focus_col)
+                .and_then(|&data_col| columns.get(data_col))
                 .map(|c| c.name())
                 .unwrap_or("");
             Some(format!("Fila {} · columna «{name}»", focus_row + 1))
         }
-        Some(Selection::Rows { focus, .. }) => Some(format!("Fila {}", focus + 1)),
+        Some(Selection::Rows { focus: row, .. }) => Some(format!("Fila {}", row + 1)),
         None => None,
     }
 }
@@ -4420,6 +4804,16 @@ fn pinned_gutter_edges(viewport_left: f32, pixels_per_point: f32) -> (f32, f32) 
     (left, right)
 }
 
+fn clip_pane(x0: f32, x1: f32, clip: Rect) -> Rect {
+    let a = x0.max(clip.left());
+    let b = x1.min(clip.right());
+    if b <= a {
+        Rect::NOTHING
+    } else {
+        Rect::from_min_max(Pos2::new(a, clip.top()), Pos2::new(b, clip.bottom()))
+    }
+}
+
 fn paint_grid_content(
     ui: &Ui,
     origin: Pos2,
@@ -4428,8 +4822,9 @@ fn paint_grid_content(
     grid: &mut GridCache,
     selection: Option<Selection>,
     table_w: f32,
-    total_w: f32,
+    _total_w: f32,
     sort: Option<(usize, SortDir)>,
+    reorder: Option<(usize, Option<f32>)>,
 ) {
     let p = palette();
     let GridCache {
@@ -4439,74 +4834,150 @@ fn paint_grid_content(
         char_w,
         cells,
         order,
+        vis_order,
+        pinned_count,
         ..
     } = grid;
     let widths: &[f32] = widths.as_slice();
     let col_offsets: &[f32] = col_offsets.as_slice();
     let header_galleys: &[Arc<Galley>] = header_galleys.as_slice();
+    let vis_order: &[usize] = vis_order.as_slice();
+    let pinned_count = *pinned_count;
     let char_w = *char_w;
     let columns = data.columns();
     let row_count = data.row_count();
+    let n_cols = columns.len();
     let painter = ui.painter();
     let clip = ui.clip_rect();
     let ppp = painter.pixels_per_point();
     let (pinned_x, pinned_right) = pinned_gutter_edges(clip.left(), ppp);
     let gutter_left = pinned_x.min(clip.left());
+    let pinned_w = col_offsets.get(pinned_count).copied().unwrap_or(0.0);
+    let pane_left = pinned_right + pinned_w;
     let header_y = snap_to_pixels(clip.top(), ppp);
     let body_top = GRID_HEADER_H;
     let body_screen_top = origin.y + body_top;
     let body_h = row_count as f32 * GRID_ROW_H;
     let vis_body_top = body_screen_top.max(clip.top());
     let vis_body_bottom = (body_screen_top + body_h).min(clip.bottom());
+    let width_v = |v: usize| widths[vis_order[v]];
+    let x_v = |v: usize| -> f32 {
+        if v < pinned_count {
+            pinned_right + col_offsets[v]
+        } else {
+            origin.x + GRID_ROWNUM_W + col_offsets[v]
+        }
+    };
+    let scroll_clip = clip_pane(pane_left, clip.right(), clip);
+    let pinned_clip = clip_pane(pinned_right, pane_left, clip);
+    let scroll_painter = painter.with_clip_rect(scroll_clip);
+    let pinned_painter = painter.with_clip_rect(pinned_clip);
 
-    let (first_col, last_col) = visible_columns(col_offsets, viewport);
     let (first_row, last_row) = visible_rows(viewport, body_top, row_count);
+    // Visible visual positions: all pinned columns plus the unpinned ones
+    // intersecting the scrollable pane.
+    let mut visible_v: Vec<usize> = (0..pinned_count).collect();
+    if pinned_count < n_cols {
+        let x_min = (pane_left - origin.x - GRID_ROWNUM_W).max(0.0);
+        let x_max = (clip.right() - origin.x - GRID_ROWNUM_W).max(0.0);
+        let first = col_offsets
+            .partition_point(|&o| o <= x_min)
+            .saturating_sub(1)
+            .max(pinned_count);
+        let last = col_offsets
+            .partition_point(|&o| o < x_max)
+            .clamp(pinned_count, n_cols);
+        let first = first.min(last);
+        visible_v.extend(first..last);
+    }
 
     let sel_rows = selection.map(|s| s.row_range());
     let sel_cells = selection.and_then(|s| s.cell_range());
     let whole_rows = matches!(selection, Some(Selection::Rows { .. }));
 
-    // Column separators for the visible body; the row-number gutter is painted
-    // later, pinned to the left edge of the viewport.
+    // Column separators for the visible body.
     if vis_body_bottom > vis_body_top {
-        for col in first_col..last_col {
-            let x = origin.x + GRID_ROWNUM_W + col_offsets[col] + widths[col];
-            painter.vline(
+        for &v in &visible_v {
+            let x = x_v(v) + width_v(v);
+            let target = if v < pinned_count {
+                &pinned_painter
+            } else {
+                &scroll_painter
+            };
+            target.vline(
                 x - 0.5,
                 vis_body_top..=vis_body_bottom,
                 Stroke::new(1.0, p.border),
+            );
+        }
+        if pinned_count > 0 && pinned_w > 0.0 {
+            painter.vline(
+                pane_left - 0.5,
+                vis_body_top..=vis_body_bottom,
+                Stroke::new(1.0, p.border_strong),
             );
         }
     }
 
     for row_ix in first_row..last_row {
         let y = body_screen_top + row_ix as f32 * GRID_ROW_H;
-
         let row_touched = sel_rows
             .map(|(first, last)| row_ix >= first && row_ix <= last)
             .unwrap_or(false);
         if whole_rows && row_touched {
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(table_w, GRID_ROW_H)),
+            scroll_painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(scroll_clip.left(), y),
+                    Vec2::new(scroll_clip.width(), GRID_ROW_H),
+                ),
                 CornerRadius::ZERO,
                 p.selected,
             );
-        } else if let Some((r0, r1, c0, c1)) = sel_cells {
-            if row_ix >= r0 && row_ix <= r1 {
-                let x0 = origin.x + GRID_ROWNUM_W + col_offsets[c0];
-                let x1 = origin.x + GRID_ROWNUM_W + col_offsets[c1] + widths[c1];
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, GRID_ROW_H)),
+            if pinned_count > 0 {
+                pinned_painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(pinned_right, y),
+                        Vec2::new(pinned_w, GRID_ROW_H),
+                    ),
                     CornerRadius::ZERO,
                     p.selected,
                 );
             }
+        } else if let Some((r0, r1, c0, c1)) = sel_cells {
+            if row_ix >= r0 && row_ix <= r1 {
+                // Selection columns are visual positions; clip each segment
+                // to its pane.
+                if c0 < pinned_count {
+                    let v1 = c1.min(pinned_count - 1);
+                    let x0 = pinned_right + col_offsets[c0];
+                    let x1 = pinned_right + col_offsets[v1 + 1];
+                    pinned_painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, GRID_ROW_H)),
+                        CornerRadius::ZERO,
+                        p.selected,
+                    );
+                }
+                if c1 >= pinned_count {
+                    let v0 = c0.max(pinned_count);
+                    let x0 = origin.x + GRID_ROWNUM_W + col_offsets[v0];
+                    let x1 = origin.x + GRID_ROWNUM_W + col_offsets[c1 + 1];
+                    scroll_painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(x0, y), Vec2::new(x1 - x0, GRID_ROW_H)),
+                        CornerRadius::ZERO,
+                        p.selected,
+                    );
+                }
+            }
         }
 
-        for col in first_col..last_col {
+        for &v in &visible_v {
+            let col = vis_order[v];
             let column = &columns[col];
-            let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
-            let width = widths[col];
+            let x = x_v(v);
+            let width = width_v(v);
+            if width <= 0.0 {
+                continue;
+            }
             let galley = cell_galley(painter, cells, order, char_w, data, row_ix, col, width);
             let size = galley.size();
             let tx = if column.is_numeric() {
@@ -4514,39 +4985,59 @@ fn paint_grid_content(
             } else {
                 x + 6.0
             };
-            painter.galley(
+            let target = if v < pinned_count {
+                &pinned_painter
+            } else {
+                &scroll_painter
+            };
+            target.galley(
                 Pos2::new(tx, y + GRID_ROW_H * 0.5 - size.y * 0.5),
                 galley,
                 p.text,
             );
         }
 
-        painter.hline(
-            origin.x..=origin.x + table_w,
+        scroll_painter.hline(
+            scroll_clip.left()..=scroll_clip.right(),
             y + GRID_ROW_H - 0.5,
             Stroke::new(1.0, p.border),
         );
+        if pinned_count > 0 {
+            pinned_painter.hline(
+                pinned_right..=pane_left,
+                y + GRID_ROW_H - 0.5,
+                Stroke::new(1.0, p.border),
+            );
+        }
     }
 
-    // Cell under the pointer gets the same accent outline as a selected cell but
-    // no fill; clicking it turns it into the real (blue-filled) selection.
+    // Cell under the pointer gets the accent outline (hover preview).
     if row_count > 0 && ui.rect_contains_pointer(clip) {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
             if pos.y >= body_screen_top
                 && pos.y < body_screen_top + body_h
                 && pos.x >= pinned_right
             {
-                if let Some(col) = col_index_at(col_offsets, pos.x - origin.x - GRID_ROWNUM_W) {
+                let hover_v = if pos.x < pane_left {
+                    col_index_at(col_offsets, pos.x - pinned_right)
+                        .filter(|v| *v < pinned_count)
+                } else {
+                    col_index_at(col_offsets, pos.x - origin.x - GRID_ROWNUM_W)
+                        .filter(|v| *v >= pinned_count)
+                };
+                if let Some(v) = hover_v {
                     let row = ((pos.y - body_screen_top) / GRID_ROW_H).floor() as usize;
                     if row < row_count {
                         let rect = Rect::from_min_size(
-                            Pos2::new(
-                                origin.x + GRID_ROWNUM_W + col_offsets[col],
-                                body_screen_top + row as f32 * GRID_ROW_H,
-                            ),
-                            Vec2::new(widths[col], GRID_ROW_H),
+                            Pos2::new(x_v(v), body_screen_top + row as f32 * GRID_ROW_H),
+                            Vec2::new(width_v(v), GRID_ROW_H),
                         );
-                        painter.rect_stroke(
+                        let target = if v < pinned_count {
+                            &pinned_painter
+                        } else {
+                            &scroll_painter
+                        };
+                        target.rect_stroke(
                             rect,
                             CornerRadius::ZERO,
                             Stroke::new(1.5, p.accent),
@@ -4565,12 +5056,23 @@ fn paint_grid_content(
         ..
     }) = selection
     {
-        if focus_row >= first_row && focus_row < last_row && focus_col >= first_col && focus_col < last_col
+        if focus_row >= first_row
+            && focus_row < last_row
+            && focus_col < n_cols
+            && visible_v.contains(&focus_col)
         {
-            let x = origin.x + GRID_ROWNUM_W + col_offsets[focus_col];
             let y = body_screen_top + focus_row as f32 * GRID_ROW_H;
-            painter.rect_stroke(
-                Rect::from_min_size(Pos2::new(x, y), Vec2::new(widths[focus_col], GRID_ROW_H)),
+            let rect = Rect::from_min_size(
+                Pos2::new(x_v(focus_col), y),
+                Vec2::new(width_v(focus_col), GRID_ROW_H),
+            );
+            let target = if focus_col < pinned_count {
+                &pinned_painter
+            } else {
+                &scroll_painter
+            };
+            target.rect_stroke(
+                rect,
                 CornerRadius::ZERO,
                 Stroke::new(1.5, p.accent),
                 StrokeKind::Inside,
@@ -4578,9 +5080,7 @@ fn paint_grid_content(
         }
     }
 
-    // Row-number gutter, pinned to the left edge of the viewport so horizontal
-    // scrolling never hides it. Its fill covers the full viewport height and is
-    // painted after the rows so no cell content can show through it.
+    // Row-number gutter, pinned to the left edge of the viewport.
     painter.rect_filled(
         Rect::from_min_max(
             Pos2::new(gutter_left, clip.top()),
@@ -4635,22 +5135,21 @@ fn paint_grid_content(
         );
     }
 
-    // Sticky header painted last so rows scroll underneath it. It is anchored and
-    // snapped to the viewport's top edge, so it does not jitter while scrolling;
-    // column headers are clipped to the right of the pinned gutter.
+    // Sticky header painted last so rows scroll underneath it.
     let header_top = header_y.min(clip.top());
     let header_bottom = header_y + GRID_HEADER_H;
-    let header_rect = Rect::from_min_max(
-        Pos2::new(origin.x, header_top),
-        Pos2::new(origin.x + total_w, header_bottom),
-    );
     let header = painter.with_clip_rect(clip);
-    header.rect_filled(header_rect, CornerRadius::ZERO, p.panel);
-    let header_data = painter.with_clip_rect(Rect::from_min_max(
-        Pos2::new(pinned_right, header_top),
-        Pos2::new(clip.right(), header_bottom),
-    ));
-    let header_hover_col = ui
+    header.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(clip.left(), header_top),
+            Pos2::new(clip.right(), header_bottom),
+        ),
+        CornerRadius::ZERO,
+        p.panel,
+    );
+    let header_scroll = painter.with_clip_rect(clip_pane(pane_left, clip.right(), clip));
+    let header_pinned = painter.with_clip_rect(clip_pane(pinned_right, pane_left, clip));
+    let header_hover_v = ui
         .input(|i| i.pointer.hover_pos())
         .filter(|pos| {
             pos.y >= header_top
@@ -4658,29 +5157,48 @@ fn paint_grid_content(
                 && pos.x >= pinned_right
                 && pos.x <= clip.right()
         })
-        .and_then(|pos| col_index_at(col_offsets, pos.x - origin.x - GRID_ROWNUM_W));
-    for col in first_col..last_col {
-        let x = origin.x + GRID_ROWNUM_W + col_offsets[col];
+        .and_then(|pos| {
+            if pos.x < pane_left {
+                col_index_at(col_offsets, pos.x - pinned_right)
+                    .filter(|v| *v < pinned_count)
+            } else {
+                col_index_at(col_offsets, pos.x - origin.x - GRID_ROWNUM_W)
+                    .filter(|v| *v >= pinned_count)
+            }
+        });
+    let dragged_src = reorder.map(|(src, _)| src);
+    for &v in &visible_v {
+        let col = vis_order[v];
+        let x = x_v(v);
+        let width = width_v(v);
+        let target = if v < pinned_count {
+            &header_pinned
+        } else {
+            &header_scroll
+        };
         if let Some(galley) = header_galleys.get(col) {
             let ty = header_y + GRID_HEADER_H * 0.5 - galley.size().y * 0.5;
-            header_data.galley(Pos2::new(x + 6.0, ty), galley.clone(), p.text);
+            let color = if dragged_src == Some(v) {
+                p.muted
+            } else {
+                p.text
+            };
+            target.galley(Pos2::new(x + 6.0, ty), galley.clone(), color);
         }
-        header_data.vline(
-            x + widths[col] - 0.5,
+        target.vline(
+            x + width - 0.5,
             header_top..=header_bottom,
             Stroke::new(1.0, p.border),
         );
-        // Sort indicator at the right edge: a small badge filled with the
-        // header background masks any text under it; the arrow is always
-        // visible on the sorted column and on hover for the other headers.
+        // Sort indicator badge at the right edge (masks text underneath).
         let sorted = sort.filter(|(c, _)| *c == col);
-        if sorted.is_some() || header_hover_col == Some(col) {
+        if sorted.is_some() || header_hover_v == Some(v) {
             let dir = sorted.map(|(_, d)| d).unwrap_or(SortDir::Asc);
-            let hovered = header_hover_col == Some(col);
-            let cx = x + widths[col] - 13.0;
+            let hovered = header_hover_v == Some(v);
+            let cx = x + width - 13.0;
             let cy = header_y + GRID_HEADER_H * 0.5;
             let badge = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(16.0, 16.0));
-            header_data.rect_filled(
+            target.rect_filled(
                 badge,
                 CornerRadius::same(3),
                 if hovered { p.hover } else { p.panel },
@@ -4698,18 +5216,35 @@ fn paint_grid_content(
                     Pos2::new(cx + 3.9, cy - 2.1),
                 ]
             };
-            header_data.add(egui::Shape::convex_polygon(
+            target.add(egui::Shape::convex_polygon(
                 points,
                 p.text,
                 Stroke::NONE,
             ));
         }
     }
-    // The empty row-number header cell has no right nor bottom border; the header's
-    // bottom rule starts at the first data column, one point left so its first pixel
-    // closes the corner against the body gutter's right border.
+    // Reorder drop indicator: vertical accent line between columns.
+    if let Some((_, Some(line_x))) = reorder {
+        let target = if line_x < pane_left {
+            &header_pinned
+        } else {
+            &header_scroll
+        };
+        target.vline(
+            line_x,
+            header_top..=header_bottom,
+            Stroke::new(2.0, p.accent),
+        );
+    }
+    if pinned_count > 0 && pinned_w > 0.0 {
+        header.vline(
+            pane_left - 0.5,
+            header_top..=header_bottom,
+            Stroke::new(1.0, p.border_strong),
+        );
+    }
     header.hline(
-        (pinned_right - 1.0)..=origin.x + table_w,
+        (pinned_right - 1.0)..=(origin.x + table_w).max(clip.right()),
         header_bottom - 0.5,
         Stroke::new(1.0, p.border_strong),
     );
@@ -4863,6 +5398,7 @@ mod million_row_bench {
                             table_w,
                             total_w,
                             None,
+                        None,
                         );
                     });
                 });
@@ -4970,15 +5506,15 @@ mod pinned_gutter_tests {
                     events.push(wheel(Vec2::new(-120.0, 0.0), egui::Modifiers::SHIFT));
                 }
                 let out = run_frame(&ctx, &mut tab, events);
-                let texts = text_positions(&out, &["1", "col0"]);
+                let texts = text_positions(&out, &["1", "col2"]);
                 if let Some((_, x, _)) = texts.iter().find(|(s, _, _)| s == "1") {
                     gutter_x.push(*x);
                 }
-                if let Some((_, x, _)) = texts.iter().find(|(s, _, _)| s == "col0") {
+                if let Some((_, x, _)) = texts.iter().find(|(s, _, _)| s == "col2") {
                     header_x.push(*x);
                 }
             }
-            assert!(header_x.len() >= 2, "ppp {ppp}: header col0 should be painted");
+            assert!(header_x.len() >= 2, "ppp {ppp}: header col2 should be painted");
             assert!(
                 *header_x.last().unwrap() < header_x[1] - 50.0,
                 "ppp {ppp}: horizontal scroll did not move the columns: {header_x:?}"
@@ -5637,6 +6173,200 @@ mod full_frame_bench {
         );
         assert_eq!(app2.table_filter, "tabla_12");
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
+    fn column_pin_unpin_and_reorder_helpers_keep_groups_separate() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 4));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            );
+        };
+        run(&ctx, &mut app);
+        let names = |tab: &TableTab| -> Vec<String> {
+            tab.grid
+                .vis_order
+                .iter()
+                .map(|&c| tab.data.as_ref().unwrap().columns()[c].name().to_string())
+                .collect()
+        };
+        let total = app.tabs[0].grid.col_offsets.last().copied().unwrap();
+        {
+            let tab = &mut app.tabs[0];
+            let data = tab.data.as_ref().unwrap();
+            grid_pin_column(&mut tab.grid, data, "columna_2");
+            assert_eq!(tab.grid.pinned_count, 1);
+            assert_eq!(names(tab)[0], "columna_2");
+            assert_eq!(tab.grid.col_pos[2], 0);
+            assert_eq!(
+                tab.grid.col_offsets[1],
+                tab.grid.widths[2],
+                "pinned pane width equals the pinned column width"
+            );
+            assert_eq!(tab.grid.col_offsets.last().copied().unwrap(), total);
+            grid_pin_column(&mut tab.grid, data, "columna_0");
+            assert_eq!(tab.grid.pinned_count, 2);
+            assert_eq!(
+                &names(tab)[..2],
+                &["columna_2".to_string(), "columna_0".to_string()]
+            );
+            // Reorder within the pinned group only.
+            assert!(grid_move_column(&mut tab.grid, data, "columna_2", 1));
+            assert_eq!(
+                &names(tab)[..2],
+                &["columna_0".to_string(), "columna_2".to_string()]
+            );
+            // Moving a pinned column "past" the group cannot cross into unpinned.
+            assert!(!grid_move_column(&mut tab.grid, data, "columna_2", 5));
+            assert_eq!(
+                &names(tab)[..2],
+                &["columna_0".to_string(), "columna_2".to_string()]
+            );
+            // Unpin drops it at the start of the unpinned group.
+            grid_unpin_column(&mut tab.grid, data, "columna_2");
+            assert_eq!(tab.grid.pinned_count, 1);
+            assert_eq!(
+                names(tab),
+                vec![
+                    "columna_0".to_string(),
+                    "columna_2".to_string(),
+                    "columna_1".to_string(),
+                    "columna_3".to_string()
+                ]
+            );
+            // Unpinned reorder stays after the pinned prefix.
+            assert!(grid_move_column(&mut tab.grid, data, "columna_3", 1));
+            assert_eq!(
+                names(tab),
+                vec![
+                    "columna_0".to_string(),
+                    "columna_2".to_string(),
+                    "columna_3".to_string(),
+                    "columna_1".to_string()
+                ]
+            );
+        }
+        // Visual order and pinned set survive a layout reset (re-query).
+        app.tabs[0].grid.reset();
+        run(&ctx, &mut app);
+        assert_eq!(
+            names(&app.tabs[0]),
+            vec![
+                "columna_0".to_string(),
+                "columna_2".to_string(),
+                "columna_3".to_string(),
+                "columna_1".to_string()
+            ]
+        );
+        assert_eq!(app.tabs[0].grid.pinned_count, 1);
+    }
+
+    #[test]
+    fn pinned_column_is_painted_in_the_frozen_pane_left_of_the_rest() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 4));
+        app.tabs[0].grid.pinned.insert("columna_1".into());
+        app.tabs[0].grid.visual_names = vec![
+            "columna_0".into(),
+            "columna_1".into(),
+            "columna_2".into(),
+            "columna_3".into(),
+        ];
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, None),
+        );
+        assert_eq!(app.tabs[0].grid.pinned_count, 1);
+        let mut found: Vec<(String, f32)> = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                let s = t.galley.text().to_string();
+                if s == "columna_0" || s == "columna_1" || s == "columna_2" {
+                    found.push((s, t.pos.x));
+                }
+            }
+        }
+        let x = |name: &str| {
+            found
+                .iter()
+                .find(|(s, _)| s == name)
+                .map(|(_, x)| *x)
+                .unwrap_or_else(|| panic!("{name} header not painted: {found:?}"))
+        };
+        assert!(
+            x("columna_1") < x("columna_0") && x("columna_0") < x("columna_2"),
+            "pinned column must come first: {found:?}"
+        );
+    }
+
+    #[test]
+    fn editing_selection_visual_column_maps_to_the_reordered_data_column() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 3));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            app.preprocess_input(&mut input);
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        run(&ctx, &mut app, vec![]);
+        {
+            let tab = &mut app.tabs[0];
+            let data = tab.data.as_ref().unwrap();
+            // Visual order: col2, col0, col1 (all unpinned).
+            grid_move_column(&mut tab.grid, data, "columna_2", 0);
+            assert_eq!(tab.grid.vis_order[0], 2);
+            tab.editable = Ok(vec!["columna_0".into()]);
+            tab.grid_focus = true;
+            tab.selection = Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 0,
+                focus_col: 0,
+            });
+        }
+        let (tx, rx) = channel();
+        app.workers.insert(1, tx);
+        let enter = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        run(&ctx, &mut app, enter());
+        let edit = app.tabs[0].edit.as_ref().expect("editing starts");
+        assert_eq!(edit.col, 2, "visual position 0 is data column 2");
+        assert_eq!(edit.buffer, "valor 0-2 con texto");
+        app.tabs[0].edit.as_mut().unwrap().buffer = "cambiado".into();
+        run(&ctx, &mut app, enter());
+        match rx.try_recv() {
+            Ok(db::Command::UpdateCell {
+                col, column, value, ..
+            }) => {
+                assert_eq!(col, 2);
+                assert_eq!(column, "columna_2");
+                assert_eq!(value.as_deref(), Some("cambiado"));
+            }
+            _ => panic!("expected UpdateCell for the visual column's data column"),
+        }
     }
 
     #[test]
