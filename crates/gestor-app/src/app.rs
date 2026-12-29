@@ -133,6 +133,8 @@ struct BuilderPopup {
     step: BuilderStep,
     search: String,
     highlight: usize,
+    /// Keyboard moved the highlight: scroll it into view once.
+    scroll_to: bool,
 }
 
 /// Keyboard state of the query builder (active tab): cursor over
@@ -1001,6 +1003,7 @@ impl App {
                         if !typed.is_empty() {
                             popup.highlight = 0;
                         }
+                        popup.scroll_to = true;
                     }
                     return;
                 }
@@ -1016,6 +1019,7 @@ impl App {
                             } else {
                                 popup.highlight = popup.highlight.saturating_sub(1);
                             }
+                            popup.scroll_to = true;
                         }
                     }
                     return;
@@ -2436,6 +2440,7 @@ fn qb_open_popup(
         step,
         search: String::new(),
         highlight,
+        scroll_to: true,
     });
 }
 
@@ -2608,6 +2613,9 @@ fn qb_render_popup(
                                 if resp.hovered() {
                                     hovered = Some(i);
                                 }
+                                if i == popup.highlight && popup.scroll_to {
+                                    resp.scroll_to_me(Some(Align::Center));
+                                }
                                 if resp.clicked() {
                                     chosen = Some((*choice).clone());
                                 }
@@ -2616,6 +2624,11 @@ fn qb_render_popup(
                 });
         });
     qb.popup_rect = area.response.rect;
+    if popup.scroll_to {
+        if let Some(pop) = qb.popup.as_mut() {
+            pop.scroll_to = false;
+        }
+    }
     if let Some(h) = hovered {
         if let Some(pop) = qb.popup.as_mut() {
             pop.highlight = h;
