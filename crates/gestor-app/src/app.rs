@@ -4240,6 +4240,50 @@ fn selected_cells_tsv(
     Some(out)
 }
 
+/// Scrolls just enough to keep a cell visible after keyboard navigation.
+fn scroll_cell_into_view(
+    scroll: &mut Vec2,
+    grid: &GridCache,
+    grid_rect: Rect,
+    row: usize,
+    visual_col: Option<usize>,
+    max_offset: Vec2,
+    ppp: f32,
+) {
+    let row_h = GRID_ROW_H;
+    let visible_rows = (((grid_rect.height() - GRID_HEADER_H) / row_h).floor() as usize).max(1);
+    let first_row = (scroll.y / row_h).round().max(0.0) as usize;
+    if row < first_row {
+        scroll.y = row as f32 * row_h;
+    } else if row >= first_row + visible_rows {
+        scroll.y = (row + 1 - visible_rows) as f32 * row_h;
+    }
+    scroll.y = ((scroll.y / row_h).round() * row_h).clamp(0.0, max_offset.y);
+    let Some(v) = visual_col else {
+        return;
+    };
+    let pinned_count = grid.pinned_count.min(grid.vis_order.len());
+    if v < pinned_count {
+        return;
+    }
+    let (_, gutter_right) = pinned_gutter_edges(grid_rect.left(), ppp);
+    let pinned_w = grid.col_offsets.get(pinned_count).copied().unwrap_or(0.0);
+    let pane_left = gutter_right + pinned_w;
+    let pane_width = (grid_rect.right() - pane_left).max(1.0);
+    let inner_offset = grid.col_offsets.get(v).copied().unwrap_or(0.0) - pinned_w;
+    let w = grid_col_width(grid, v);
+    if inner_offset < scroll.x {
+        scroll.x = inner_offset;
+    } else if inner_offset + w - scroll.x > pane_width {
+        scroll.x = if w >= pane_width {
+            inner_offset
+        } else {
+            inner_offset + w - pane_width
+        };
+    }
+    scroll.x = scroll.x.clamp(0.0, max_offset.x);
+}
+
 /// Starts multi-cell editing for a multi-cell selection; false when the
 /// selection has zero or one cell (single-cell editing handles that).
 fn try_begin_multi_edit(
@@ -4808,6 +4852,72 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     }
     scroll.x = scroll.x.clamp(0.0, max_offset.x);
     scroll.y = ((scroll.y / GRID_ROW_H).round() * GRID_ROW_H).clamp(0.0, max_offset.y);
+
+    let arrow = if edit.is_none()
+        && multi_edit.is_none()
+        && *grid_focus
+        && selection.is_some()
+        && !ui.ctx().egui_wants_keyboard_input()
+    {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+            Some((0isize, -1isize))
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+            Some((0isize, 1isize))
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            Some((-1isize, 0isize))
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            Some((1isize, 0isize))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((dr, dc)) = arrow
+        && row_count > 0
+        && !grid.vis_order.is_empty()
+    {
+        let ppp = ui.pixels_per_point();
+        match *selection {
+            Some(Selection::Cells {
+                focus_row,
+                focus_col,
+                ..
+            }) => {
+                let nr = (focus_row as isize + dr)
+                    .clamp(0, (row_count - 1) as isize) as usize;
+                let nc = (focus_col as isize + dc)
+                    .clamp(0, (grid.vis_order.len() - 1) as isize) as usize;
+                *selection = Some(Selection::Cells {
+                    anchor_row: nr,
+                    anchor_col: nc,
+                    focus_row: nr,
+                    focus_col: nc,
+                });
+                selection_changed = true;
+                scroll_cell_into_view(
+                    scroll,
+                    grid,
+                    grid_rect,
+                    nr,
+                    Some(nc),
+                    max_offset,
+                    ppp,
+                );
+            }
+            Some(Selection::Rows { focus, .. }) if dr != 0 => {
+                let nr = (focus as isize + dr)
+                    .clamp(0, (row_count - 1) as isize) as usize;
+                *selection = Some(Selection::Rows {
+                    anchor: nr,
+                    focus: nr,
+                });
+                selection_changed = true;
+                scroll_cell_into_view(scroll, grid, grid_rect, nr, None, max_offset, ppp);
+            }
+            _ => {}
+        }
+    }
 
     let out = ScrollArea::both()
         .auto_shrink([false, false])
@@ -6353,6 +6463,100 @@ mod pinned_gutter_tests {
             )),
             "Ctrl+C must copy selected cells as tab/newline separated text"
         );
+    }
+
+    #[test]
+    fn arrow_keys_move_cell_selection_and_scroll_it_into_view() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(40);
+        tab.grid_focus = true;
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 0,
+            focus_col: 0,
+        });
+        let arrow = |key: egui::Key| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let _ = run_frame(&ctx, &mut tab, arrow(egui::Key::ArrowRight));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 1,
+                focus_row: 0,
+                focus_col: 1,
+            })
+        );
+        // A multi-cell selection collapses to the moved focus cell.
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 2,
+            focus_col: 1,
+        });
+        let _ = run_frame(&ctx, &mut tab, arrow(egui::Key::ArrowDown));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 3,
+                anchor_col: 1,
+                focus_row: 3,
+                focus_col: 1,
+            })
+        );
+        // Walking past the viewport scrolls the grid to keep the cell visible.
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 0,
+            focus_col: 0,
+        });
+        for _ in 0..30 {
+            let _ = run_frame(&ctx, &mut tab, arrow(egui::Key::ArrowDown));
+        }
+        assert!(matches!(
+            tab.selection,
+            Some(Selection::Cells {
+                focus_row: 30,
+                focus_col: 0,
+                ..
+            })
+        ));
+        assert!(tab.scroll.y > 0.0, "vertical scroll should follow selection");
+        for _ in 0..11 {
+            let _ = run_frame(&ctx, &mut tab, arrow(egui::Key::ArrowRight));
+        }
+        assert!(matches!(
+            tab.selection,
+            Some(Selection::Cells {
+                focus_row: 30,
+                focus_col: 11,
+                ..
+            })
+        ));
+        assert!(tab.scroll.x > 0.0, "horizontal scroll should follow selection");
+        // Movement clamps at the table edges (39 rows, 12 columns).
+        for _ in 0..20 {
+            let _ = run_frame(&ctx, &mut tab, arrow(egui::Key::ArrowRight));
+            let _ = run_frame(&ctx, &mut tab, arrow(egui::Key::ArrowDown));
+        }
+        assert!(matches!(
+            tab.selection,
+            Some(Selection::Cells {
+                focus_row: 39,
+                focus_col: 11,
+                ..
+            })
+        ));
     }
 
     #[test]
