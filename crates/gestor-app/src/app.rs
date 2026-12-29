@@ -810,7 +810,18 @@ impl App {
                 return;
             }
             let typed = self.table_filter.trim().to_string();
-            let suggestion = self.filter_suggestion(&typed);
+            let needle = typed.to_lowercase();
+            // Once arrows picked a table, the input is out of "typing" mode:
+            // Enter opens that table instead of completing the text.
+            let sel = self
+                .filter_sel
+                .clone()
+                .filter(|(t, ..)| !needle.is_empty() && *t == needle);
+            let suggestion = if sel.is_some() {
+                None
+            } else {
+                self.filter_suggestion(&typed)
+            };
             let needs = suggestion.as_ref().is_some_and(|full| {
                 !typed.is_empty() && full.to_lowercase() != typed.to_lowercase()
             });
@@ -823,7 +834,16 @@ impl App {
                 plain || back
             });
             let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            if needs && (tab || enter) {
+            if enter && !tab && sel.is_some() {
+                let (_, c, d, n) = sel.unwrap();
+                if self
+                    .filtered_tables(&needle)
+                    .iter()
+                    .any(|x| x.0 == c && x.1 == d && x.2 == n)
+                {
+                    self.open_table(c, d, n);
+                }
+            } else if needs && (tab || enter) {
                 let full = suggestion.unwrap();
                 let n = full.chars().count();
                 self.table_filter = full;
@@ -3904,6 +3924,69 @@ mod full_frame_bench {
         run(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert_eq!(app.table_filter, "ventas_2024", "Enter must not clear the filter");
         assert_eq!(ctx.memory(|m| m.focused()), Some(fid));
+    }
+
+    #[test]
+    fn enter_opens_the_selected_table_instead_of_completing() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        app.conn_state.insert(1, ConnState::Connected);
+        let (tx, _rx) = channel();
+        app.workers.insert(1, tx);
+        app.trees.insert(
+            1,
+            ConnTree {
+                databases: vec!["bd".into()],
+                expanded_dbs: HashSet::new(),
+                tables: HashMap::from([(
+                    "bd".to_string(),
+                    Ok(vec![
+                        db::TableInfo { name: "ventas_2024".into(), is_view: false },
+                        db::TableInfo { name: "ventas_2023".into(), is_view: false },
+                    ]),
+                )]),
+            },
+        );
+        app.table_filter = "ven".into();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let key = |k: egui::Key| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        run(&ctx, &mut app, vec![]);
+        let fid = conn_filter_id();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        run(&ctx, &mut app, vec![]);
+        // No selection yet: Enter completes the suggestion, opens nothing.
+        run(&ctx, &mut app, key(egui::Key::Enter));
+        assert_eq!(app.table_filter, "ventas_2023");
+        assert!(app.tabs.iter().all(|t| t.table != "ventas_2023"));
+        // Filter again, pick with the arrow, Enter opens that table.
+        app.table_filter = "ven".into();
+        run(&ctx, &mut app, vec![]);
+        run(&ctx, &mut app, key(egui::Key::ArrowDown));
+        assert_eq!(
+            app.filter_sel.as_ref().map(|s| s.3.as_str()),
+            Some("ventas_2023")
+        );
+        run(&ctx, &mut app, key(egui::Key::Enter));
+        assert_eq!(app.table_filter, "ven", "Enter must not rewrite the filter");
+        let opened = app.tabs.iter().find(|t| t.table == "ventas_2023");
+        assert!(opened.is_some(), "selected table opens in a tab");
+        assert_eq!(app.active_tab, opened.map(|t| t.id));
     }
 
     #[test]
