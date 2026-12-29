@@ -1,4 +1,4 @@
-//! Main window: toolbar, connection tree, editor tabs + virtualized grid,
+//! Main window: connection tree, editor tabs + virtualized grid,
 //! bottom query builder strip and status bar.
 
 use crate::db;
@@ -885,30 +885,6 @@ impl App {
     }
 
     // ----- panels ----------------------------------------------------------
-
-    fn toolbar(&mut self, ui: &mut Ui) {
-        let p = palette();
-        egui::Panel::top("toolbar")
-            .resizable(false)
-            .exact_size(40.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.chrome)
-                    .inner_margin(egui::Margin::symmetric(10, 0)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let new_btn = ui.add(egui::Button::new(
-                        RichText::new("+  Nueva conexión…")
-                            .font(font(12.5))
-                            .color(p.text),
-                    ));
-                    if new_btn.clicked() {
-                        self.open_new_dialog();
-                    }
-                });
-            });
-    }
 
     /// Custom 30 px title bar (VS Code style): brand, drag zone and the
     /// minimize / maximize / close buttons, since the native caption is
@@ -2531,7 +2507,6 @@ impl App {
         self.capture_tree_keys(ui);
         self.capture_type_to_filter(ui);
         self.title_bar(ui);
-        self.toolbar(ui);
         self.status_bar(ui);
         self.sidebar(ui);
         self.editor(ui);
@@ -6668,7 +6643,6 @@ mod full_frame_bench {
                 };
                 let t0 = Instant::now();
                 let mut out = ctx.run_ui(input, |ui| {
-                    app.toolbar(ui);
                     app.status_bar(ui);
                     app.sidebar(ui);
                     app.editor(ui);
@@ -6707,7 +6681,6 @@ mod full_frame_bench {
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| {
-                app.toolbar(ui);
                 app.status_bar(ui);
                 app.sidebar(ui);
                 app.editor(ui);
@@ -6899,7 +6872,6 @@ mod full_frame_bench {
                 };
                 let t0 = Instant::now();
                 let mut out = ctx.run_ui(input, |ui| {
-                    app.toolbar(ui);
                     app.status_bar(ui);
                     app.sidebar(ui);
                     app.editor(ui);
