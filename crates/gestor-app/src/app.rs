@@ -1675,6 +1675,16 @@ impl App {
             self.tree_sel = None;
             self.clear_grid_focus();
             ctx.memory_mut(|m| m.request_focus(fid));
+            // Focus gained by typing starts with the caret at the end; without
+            // this the TextEdit state's default cursor sits at 0 and the next
+            // characters get inserted before the first one.
+            let mut st =
+                egui::text_edit::TextEditState::load(&ctx, fid).unwrap_or_default();
+            let n = self.table_filter.chars().count();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(n),
+            )));
+            st.store(&ctx, fid);
         }
     }
 
@@ -5993,13 +6003,31 @@ mod full_frame_bench {
     fn type_to_filter_captures_text_when_nothing_has_focus() {
         let ctx = egui::Context::default();
         let mut app = make_app(ctx.clone(), make_tab(20, 4));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            screen_rect: Some(screen),
             events: vec![egui::Event::Text("ta".into())],
             ..Default::default()
         };
         let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
-        assert_eq!(app.table_filter, "ta", "typed text goes to the filter");
+        // The captured text leaves the caret at the end, so the next keystroke
+        // typed into the now-focused input appends instead of prepending.
+        let fid = conn_filter_id();
+        let st = egui::text_edit::TextEditState::load(&ctx, fid).unwrap();
+        assert_eq!(
+            st.cursor.char_range().map(|r| r.primary),
+            Some(egui::text::CCursor::new(2)),
+            "caret must sit after the typed text"
+        );
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Text("b".into())],
+                ..Default::default()
+            },
+            |ui| app.ui(ui, None),
+        );
+        assert_eq!(app.table_filter, "tab", "next keystroke appends to the filter");
         assert_eq!(
             ctx.memory(|m| m.focused()),
             Some(conn_filter_id()),
