@@ -1234,16 +1234,40 @@ impl App {
                 plain || back
             });
             let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            if enter && !tab && sel.is_some() {
-                let (_, c, d, n) = sel.unwrap();
-                if self
-                    .filtered_tables(&needle)
-                    .iter()
-                    .any(|x| x.0 == c && x.1 == d && x.2 == n)
-                {
-                    self.open_table(c, d, n);
+            if enter && !tab {
+                if let Some((_, c, d, n)) = sel {
+                    if self
+                        .filtered_tables(&needle)
+                        .iter()
+                        .any(|x| x.0 == c && x.1 == d && x.2 == n)
+                    {
+                        self.open_table(c, d, n);
+                    }
+                } else {
+                    // Enter ends the search: select the exact / nearest table,
+                    // same first pick the arrows make.
+                    let list = self.filtered_tables(&needle);
+                    if !list.is_empty() {
+                        let idx = match list
+                            .iter()
+                            .position(|(_, _, n)| n.to_lowercase() == needle)
+                        {
+                            Some(i) => i,
+                            None => match self.filter_suggestion(&needle) {
+                                Some(best) => list
+                                    .iter()
+                                    .position(|(_, _, n)| *n == best)
+                                    .unwrap_or(0),
+                                None => 0,
+                            },
+                        };
+                        let (cid, db, name) = &list[idx];
+                        self.filter_sel =
+                            Some((needle.clone(), *cid, db.clone(), name.clone()));
+                        self.filter_sel_changed = true;
+                    }
                 }
-            } else if needs && (tab || enter) {
+            } else if needs && tab {
                 let full = suggestion.unwrap();
                 let n = full.chars().count();
                 self.table_filter = full;
@@ -1442,6 +1466,7 @@ impl App {
                                 });
                             let out = edit.show(ui);
                             let typed_now = self.table_filter.trim().to_string();
+                            if out.response.has_focus() {
                             if let Some(full) = self.filter_suggestion(&typed_now) {
                                 let lower_typed = typed_now.to_lowercase();
                                 if !lower_typed.is_empty()
@@ -1467,6 +1492,7 @@ impl App {
                                         p.muted,
                                     );
                                 }
+                            }
                             }
                             let sense = if self.table_filter.is_empty() {
                                 Sense::hover()
@@ -4754,7 +4780,28 @@ mod full_frame_bench {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
             ..Default::default()
         };
-        let out = ctx.run_ui(input, |ui| app.ui(ui, None));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let mut run = |events: Vec<egui::Event>| -> egui::FullOutput {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            )
+        };
+        // Unfocused input: no ghost suffix.
+        let out = run(vec![]);
+        let mut hits = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, "tas_2024", &mut hits);
+        }
+        assert!(hits.is_empty(), "unfocused input shows no ghost: {hits:?}");
+        // Focused: ghost is painted once and not clipped away.
+        let fid = conn_filter_id();
+        ctx.memory_mut(|m| m.request_focus(fid));
+        let out = run(vec![]);
         let mut hits = Vec::new();
         for cs in &out.shapes {
             walk(&cs.shape, "tas_2024", &mut hits);
@@ -4867,20 +4914,17 @@ mod full_frame_bench {
         let fid = conn_filter_id();
         ctx.memory_mut(|m| m.request_focus(fid));
         run(&ctx, &mut app, vec![]);
-        // No selection yet: Enter completes the suggestion, opens nothing.
+        // No selection yet: Enter ends the search and selects the nearest
+        // table (it does NOT autocomplete the text nor open anything).
         run(&ctx, &mut app, key(egui::Key::Enter));
-        assert_eq!(app.table_filter, "ventas_2023");
-        assert!(app.tabs.iter().all(|t| t.table != "ventas_2023"));
-        // Filter again, pick with the arrow, Enter opens that table.
-        app.table_filter = "ven".into();
-        run(&ctx, &mut app, vec![]);
-        run(&ctx, &mut app, key(egui::Key::ArrowDown));
+        assert_eq!(app.table_filter, "ven", "Enter must not rewrite the filter");
         assert_eq!(
             app.filter_sel.as_ref().map(|s| s.3.as_str()),
             Some("ventas_2023")
         );
+        assert!(app.tabs.iter().all(|t| t.table != "ventas_2023"));
+        // Second Enter opens the selected table.
         run(&ctx, &mut app, key(egui::Key::Enter));
-        assert_eq!(app.table_filter, "ven", "Enter must not rewrite the filter");
         let opened = app.tabs.iter().find(|t| t.table == "ventas_2023");
         assert!(opened.is_some(), "selected table opens in a tab");
         assert_eq!(app.active_tab, opened.map(|t| t.id));
