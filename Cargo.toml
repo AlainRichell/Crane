@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/gestor-core", "crates/gestor-app"]
 
 [workspace.package]
-version = "0.8.21"
+version = "0.8.22"
 edition = "2024"
 
 [workspace.dependencies]

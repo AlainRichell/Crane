@@ -42,6 +42,14 @@ enum SidebarAction {
     OpenTable(u64, String, String),
 }
 
+/// One visible interactive row of the connections tree (keyboard selection).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum TreeRow {
+    Conn(u64),
+    Db(u64, String),
+    Table(u64, String, String),
+}
+
 #[derive(Clone)]
 enum ConnState {
     Idle,
@@ -389,6 +397,11 @@ pub struct App {
     qb: BuilderUi,
     /// Tab (false) / Shift+Tab (true) decoded before egui sees the event.
     qb_tab: Option<bool>,
+    /// Keyboard-selected row in the connections tree.
+    tree_sel: Option<TreeRow>,
+    tree_sel_changed: bool,
+    /// Visible tree rows collected during the last sidebar render.
+    tree_rows: Vec<TreeRow>,
     perf: PerfLog,
 }
 
@@ -430,6 +443,9 @@ impl App {
             filter_sel_changed: false,
             qb: BuilderUi::new(),
             qb_tab: None,
+            tree_sel: None,
+            tree_sel_changed: false,
+            tree_rows: Vec::new(),
             perf,
         }
     }
@@ -902,6 +918,71 @@ impl App {
             });
     }
 
+    /// Arrow-key selection over the visible connections tree (connections,
+    /// databases, tables): Up/Down move with highlight + scroll, Enter acts
+    /// like clicking the row (toggle connection/db, open table).
+    fn capture_tree_keys(&mut self, ui: &mut Ui) {
+        if self.dialog.is_some() || self.connect_dialog.is_some() || self.qb.focus {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        if ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused()) == Some(conn_filter_id()) {
+            return;
+        }
+        let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+        let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+        if down || up {
+            let rows = self.tree_rows.clone();
+            if rows.is_empty() {
+                self.tree_sel = None;
+                return;
+            }
+            let cur = self
+                .tree_sel
+                .as_ref()
+                .and_then(|s| rows.iter().position(|r| r == s));
+            let idx = match cur {
+                Some(i) => {
+                    if down {
+                        (i + 1).min(rows.len() - 1)
+                    } else {
+                        i.saturating_sub(1)
+                    }
+                }
+                None => {
+                    if down {
+                        0
+                    } else {
+                        rows.len() - 1
+                    }
+                }
+            };
+            let row = rows[idx].clone();
+            if self.tree_sel.as_ref() != Some(&row) {
+                self.tree_sel = Some(row);
+                self.tree_sel_changed = true;
+            }
+            return;
+        }
+        if self.tree_sel.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            match self.tree_sel.clone().unwrap() {
+                TreeRow::Conn(id) => {
+                    if matches!(self.conn_state.get(&id), Some(ConnState::Connected)) {
+                        if !self.expanded_conns.remove(&id) {
+                            self.expanded_conns.insert(id);
+                        }
+                    } else {
+                        self.request_connect(id);
+                    }
+                }
+                TreeRow::Db(id, database) => self.toggle_db(id, database),
+                TreeRow::Table(id, database, table) => self.open_table(id, database, table),
+            }
+        }
+    }
+
     /// Strip Tab / Shift+Tab from the raw input before egui runs: while the
     /// builder owns the keyboard they mean step navigation, and egui's focus
     /// system reads raw events before our UI could consume them.
@@ -1356,6 +1437,7 @@ impl App {
         });
         if !typed.is_empty() {
             self.table_filter.push_str(&typed);
+            self.tree_sel = None;
             ctx.memory_mut(|m| m.request_focus(fid));
         }
     }
@@ -1429,6 +1511,8 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         let p = palette();
         let mut action: Option<SidebarAction> = None;
+        let mut tree_rows: Vec<TreeRow> = Vec::new();
+        let mut clicked_row: Option<TreeRow> = None;
 
         egui::Panel::left("connections")
             .resizable(true)
@@ -1615,6 +1699,8 @@ impl App {
                                 .cloned()
                                 .unwrap_or(ConnState::Idle);
                             let expanded = filtering || self.expanded_conns.contains(&id);
+                            let tree_row = TreeRow::Conn(id);
+                            let kb = self.tree_sel.as_ref() == Some(&tree_row);
                             let (resp, rect) = conn_row(
                                 ui,
                                 conn,
@@ -1622,7 +1708,15 @@ impl App {
                                 expanded,
                                 &state,
                                 &self.conn_icons,
+                                kb,
                             );
+                            tree_rows.push(tree_row.clone());
+                            if kb && self.tree_sel_changed {
+                                resp.scroll_to_me(Some(Align::Center));
+                            }
+                            if resp.clicked() {
+                                clicked_row = Some(tree_row);
+                            }
                             let on_chevron = resp
                                 .interact_pointer_pos()
                                 .map(|pos| pos.x <= rect.min.x + 20.0)
@@ -1705,7 +1799,16 @@ impl App {
                                         }
                                         let db_open =
                                             filtering || tree.expanded_dbs.contains(db_name);
-                                        let (db_resp, _) = db_row(ui, db_name, db_open);
+                                        let tree_row = TreeRow::Db(id, db_name.clone());
+                                        let kb = self.tree_sel.as_ref() == Some(&tree_row);
+                                        let (db_resp, _) = db_row(ui, db_name, db_open, kb);
+                                        tree_rows.push(tree_row.clone());
+                                        if kb && self.tree_sel_changed {
+                                            db_resp.scroll_to_me(Some(Align::Center));
+                                        }
+                                        if db_resp.clicked() {
+                                            clicked_row = Some(tree_row);
+                                        }
                                         if db_resp.clicked() && !filtering {
                                             action = Some(SidebarAction::ToggleDb(
                                                 id,
@@ -1758,10 +1861,23 @@ impl App {
                                                                     && *n == info.name
                                                             },
                                                         );
+                                                    let tree_row = TreeRow::Table(
+                                                        id,
+                                                        db_name.clone(),
+                                                        info.name.clone(),
+                                                    );
+                                                    let kb =
+                                                        self.tree_sel.as_ref() == Some(&tree_row);
                                                     let (table_resp, _) =
-                                                        table_row(ui, info, active, selected);
-                                                    if selected && self.filter_sel_changed {
+                                                        table_row(ui, info, active, selected || kb);
+                                                    tree_rows.push(tree_row.clone());
+                                                    if (selected && self.filter_sel_changed)
+                                                        || (kb && self.tree_sel_changed)
+                                                    {
                                                         table_resp.scroll_to_me(Some(Align::Center));
+                                                    }
+                                                    if table_resp.clicked() {
+                                                        clicked_row = Some(tree_row);
                                                     }
                                                     if table_resp.double_clicked() {
                                                         action = Some(SidebarAction::OpenTable(
@@ -1785,6 +1901,11 @@ impl App {
                         }
                     });
             });
+        self.tree_rows = tree_rows;
+        self.tree_sel_changed = false;
+        if let Some(row) = clicked_row {
+            self.tree_sel = Some(row);
+        }
         self.filter_sel_changed = false;
 
         match action {
@@ -2142,6 +2263,7 @@ impl App {
         let events = ui.input(|i| i.events.len());
         self.poll_events();
         self.capture_builder_keys(ui);
+        self.capture_tree_keys(ui);
         self.capture_type_to_filter(ui);
         self.title_bar(ui);
         self.toolbar(ui);
@@ -2245,11 +2367,12 @@ fn conn_row(
     expanded: bool,
     state: &ConnState,
     icons: &ConnIcons,
+    kb: bool,
 ) -> (egui::Response, Rect) {
     let p = palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
     let painter = ui.painter();
-    if selected {
+    if selected || kb {
         painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
@@ -2311,11 +2434,18 @@ fn conn_row(
     (resp, rect)
 }
 
-fn db_row(ui: &mut Ui, name: &str, expanded: bool) -> (egui::Response, Rect) {
+fn db_row(ui: &mut Ui, name: &str, expanded: bool, kb: bool) -> (egui::Response, Rect) {
     let p = palette();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
     let painter = ui.painter();
-    if resp.hovered() {
+    if kb {
+        painter.rect_filled(rect, CornerRadius::ZERO, p.selected);
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height())),
+            CornerRadius::ZERO,
+            p.accent,
+        );
+    } else if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::ZERO, p.hover);
     }
     paint_chevron(
@@ -4663,6 +4793,9 @@ mod full_frame_bench {
             filter_sel_changed: false,
             qb: BuilderUi::new(),
             qb_tab: None,
+            tree_sel: None,
+            tree_sel_changed: false,
+            tree_rows: Vec::new(),
             perf: PerfLog::disabled(),
         }
     }
@@ -4723,6 +4856,76 @@ mod full_frame_bench {
         );
         app.trees.insert(1, tree);
         app
+    }
+
+    #[test]
+    fn tree_arrows_select_rows_and_enter_acts_on_them() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 3);
+        let (tx, _rx) = channel();
+        app.workers.insert(1, tx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, None),
+            );
+        };
+        let key = |k: egui::Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.tree_rows,
+            vec![
+                TreeRow::Conn(1),
+                TreeRow::Db(1, "bd_prueba".into()),
+                TreeRow::Table(1, "bd_prueba".into(), "tabla_0".into()),
+                TreeRow::Table(1, "bd_prueba".into(), "tabla_1".into()),
+                TreeRow::Table(1, "bd_prueba".into(), "tabla_2".into()),
+            ]
+        );
+        // Down from nothing selects the first row, then walks the tree.
+        run(&ctx, &mut app, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(app.tree_sel, Some(TreeRow::Conn(1)));
+        for _ in 0..3 {
+            run(&ctx, &mut app, vec![key(egui::Key::ArrowDown)]);
+        }
+        assert_eq!(
+            app.tree_sel,
+            Some(TreeRow::Table(1, "bd_prueba".into(), "tabla_1".into()))
+        );
+        run(&ctx, &mut app, vec![key(egui::Key::ArrowDown)]);
+        run(&ctx, &mut app, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(
+            app.tree_sel,
+            Some(TreeRow::Table(1, "bd_prueba".into(), "tabla_2".into())),
+            "clamps at the last row"
+        );
+        run(&ctx, &mut app, vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(
+            app.tree_sel,
+            Some(TreeRow::Table(1, "bd_prueba".into(), "tabla_1".into()))
+        );
+        // Enter on a table opens it in a tab.
+        run(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[1].table, "tabla_1");
+        // Back in the tree (builder unfocused), Enter on a connection toggles.
+        app.qb.focus = false;
+        app.tree_sel = Some(TreeRow::Conn(1));
+        run(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        assert!(!app.expanded_conns.contains(&1));
+        run(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.expanded_conns.contains(&1));
     }
 
     #[test]
