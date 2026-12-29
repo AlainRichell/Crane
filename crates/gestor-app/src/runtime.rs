@@ -35,11 +35,21 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+/// Event loop wake-up posted by egui's repaint callback (worker threads call
+/// `ctx.request_repaint()` when data arrives).
+struct RepaintWake(Duration);
+
 pub fn run(
     egui_ctx: egui::Context,
     make_app: Box<dyn FnOnce(egui::Context, PerfLog) -> App>,
 ) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
+    let event_loop = EventLoop::<RepaintWake>::with_user_event()
+        .build()
+        .map_err(|e| format!("event loop: {e}"))?;
+    let proxy = event_loop.create_proxy();
+    egui_ctx.set_request_repaint_callback(move |info| {
+        let _ = proxy.send_event(RepaintWake(info.delay));
+    });
     let mut shell = Shell {
         egui_ctx,
         make_app: Some(make_app),
@@ -667,7 +677,7 @@ impl Active {
     }
 }
 
-impl ApplicationHandler for Shell {
+impl ApplicationHandler<RepaintWake> for Shell {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.active.is_some() {
             return;
@@ -707,6 +717,22 @@ impl ApplicationHandler for Shell {
         let response = active.egui_winit.on_window_event(&active.window, &event);
         if response.repaint {
             active.window.request_redraw();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: RepaintWake) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if event.0.is_zero() {
+            self.repaint_at = None;
+            active.window.request_redraw();
+        } else if event.0 < Duration::from_secs(3600) {
+            let at = Instant::now() + event.0;
+            self.repaint_at = Some(match self.repaint_at {
+                Some(prev) => prev.min(at),
+                None => at,
+            });
         }
     }
 
