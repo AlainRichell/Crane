@@ -4090,9 +4090,9 @@ fn begin_cell_edit(
     });
 }
 
-/// Columns that identify a row in the UPDATE: the primary key when it exists,
-/// otherwise every column (null-safe comparison in SQL, like DBeaver does for
-/// tables without a primary key; identical duplicate rows update together).
+/// Columns that identify a row in the UPDATE. The worker supplies the primary
+/// key, a NOT NULL unique index, or the comparable columns; an empty list is
+/// only a defensive fallback to every column.
 fn row_identity_columns(data: &DataSet, pk_cols: &[String]) -> Vec<String> {
     if pk_cols.is_empty() {
         data.columns()
@@ -4146,11 +4146,6 @@ fn commit_cell_edit(
             CellRef::Null => None,
             CellRef::Data(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
         };
-        if value.is_none() && !pk_cols.is_empty() {
-            return Err(format!(
-                "La columna PK «{name}» es NULL en esta fila; no se puede actualizar."
-            ));
-        }
         pk.push((name, value));
     }
     ui.memory_mut(|m| m.surrender_focus(edit_id));
@@ -4344,11 +4339,6 @@ fn handle_multi_edit_keys(
                             Some(String::from_utf8_lossy(bytes).into_owned())
                         }
                     };
-                    if value.is_none() && !pk_cols.is_empty() {
-                        errors.push(format!("fila {} · PK «{name}» es NULL", ed.row + 1));
-                        pk_ok = false;
-                        break;
-                    }
                     pk.push((name.clone(), value));
                 }
                 if !pk_ok {

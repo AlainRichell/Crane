@@ -5,9 +5,10 @@ use eframe::egui;
 use gestor_core::{
     ConnectionConfig, DataSet, DataSetBuilder, DriverKind, QuerySpec, build_query,
 };
-use mysql::consts::ColumnType;
+use mysql::consts::{CapabilityFlags, ColumnType};
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder, Params, Value};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -31,8 +32,9 @@ pub struct CellWrite {
 pub struct TableData {
     pub data: DataSet,
     pub elapsed_ms: u64,
-    /// Primary key columns when the table can be updated in place, or the
-    /// read-only reason (view / no PK / metadata error).
+    /// Columns that identify a row for in-place updates (primary key, else a
+    /// NOT NULL unique index, else the comparable columns) or the reason
+    /// editing is unavailable.
     pub editable: Result<Vec<String>, String>,
 }
 
@@ -193,18 +195,30 @@ fn worker(conn_id: u64, rx: Receiver<Command>, events: Sender<Event>, ctx: egui:
                 ..
             } => {
                 let mut results = Vec::with_capacity(updates.len());
+                let mut applied_by_row: HashMap<usize, Vec<(String, Option<String>)>> =
+                    HashMap::new();
                 for update in updates {
+                    let mut identity = update.pk;
+                    if let Some(changes) = applied_by_row.get(&update.row) {
+                        apply_prior_changes(&mut identity, changes);
+                    }
                     let result = match conn.as_mut() {
                         Some(c) => update_cell(
                             c,
                             &database,
                             &table,
                             &update.column,
-                            &update.pk,
+                            &identity,
                             update.value.as_deref(),
                         ),
                         None => Err("Sin conexión activa.".into()),
                     };
+                    if result.is_ok() {
+                        applied_by_row
+                            .entry(update.row)
+                            .or_default()
+                            .push((update.column.clone(), update.value.clone()));
+                    }
                     results.push((update.row, update.col, update.value, result));
                 }
                 EventKind::CellsUpdated { tab_id, results }
@@ -226,6 +240,7 @@ fn connect(config: &ConnectionConfig, password: &str) -> Result<(Conn, Vec<Strin
         .user(Some(config.user.trim()))
         .pass(Some(password))
         .prefer_socket(false)
+        .additional_capabilities(CapabilityFlags::CLIENT_FOUND_ROWS)
         .tcp_connect_timeout(Some(Duration::from_secs(8)));
     let mut conn = Conn::new(opts).map_err(connect_error)?;
     let databases: Vec<String> = conn.query("SHOW DATABASES").map_err(connect_error)?;
@@ -263,8 +278,7 @@ fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// Primary key columns, or empty when the table has none (editing then falls
-/// back to identifying the row by every column with null-safe comparisons).
+/// Primary key columns, or empty when the table has none.
 fn table_pk(conn: &mut Conn, database: &str, table: &str) -> Vec<String> {
     conn.exec(
         "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
@@ -275,6 +289,119 @@ fn table_pk(conn: &mut Conn, database: &str, table: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// Unique indexes usable as row identity: all columns NOT NULL, no prefix
+/// parts and no functional parts. Nullable unique keys are rejected because
+/// MySQL allows many NULLs in them (same rule as HeidiSQL's GetKeyColumns).
+fn unique_key_candidates(conn: &mut Conn, database: &str, table: &str) -> Vec<Vec<String>> {
+    let rows: Vec<(String, String, String, u64)> = conn
+        .exec(
+            "SELECT s.INDEX_NAME, COALESCE(s.COLUMN_NAME, ''), COALESCE(c.IS_NULLABLE, 'YES'), \
+             COALESCE(s.SUB_PART, 0) \
+             FROM information_schema.STATISTICS s \
+             LEFT JOIN information_schema.COLUMNS c \
+               ON c.TABLE_SCHEMA = s.TABLE_SCHEMA AND c.TABLE_NAME = s.TABLE_NAME \
+               AND c.COLUMN_NAME = s.COLUMN_NAME \
+             WHERE s.TABLE_SCHEMA = ? AND s.TABLE_NAME = ? AND s.NON_UNIQUE = 0 \
+               AND s.INDEX_NAME <> 'PRIMARY' \
+             ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX",
+            (database, table),
+        )
+        .unwrap_or_default();
+    let mut candidates: Vec<Vec<String>> = Vec::new();
+    let mut current = String::new();
+    let mut cols: Vec<String> = Vec::new();
+    let mut ok = true;
+    for (index_name, column_name, is_nullable, sub_part) in rows {
+        if index_name != current {
+            flush_unique_candidate(&mut candidates, &current, &mut cols, &mut ok);
+            current = index_name;
+        }
+        if column_name.is_empty() || is_nullable.eq_ignore_ascii_case("YES") || sub_part != 0 {
+            ok = false;
+        }
+        cols.push(column_name);
+    }
+    flush_unique_candidate(&mut candidates, &current, &mut cols, &mut ok);
+    candidates
+}
+
+fn flush_unique_candidate(
+    candidates: &mut Vec<Vec<String>>,
+    index_name: &str,
+    cols: &mut Vec<String>,
+    ok: &mut bool,
+) {
+    if !index_name.is_empty() && *ok && !cols.is_empty() {
+        candidates.push(std::mem::take(cols));
+    } else {
+        cols.clear();
+    }
+    *ok = true;
+}
+
+/// Whether a column's grid text can be compared back to the stored value
+/// safely. Float/double are approximate; binary strings/BLOBs are not valid
+/// UTF-8 text; JSON and GEOMETRY lose their exact representation.
+fn is_safe_identity_column(column_type: ColumnType, character_set: u16) -> bool {
+    if matches!(
+        column_type,
+        ColumnType::MYSQL_TYPE_FLOAT
+            | ColumnType::MYSQL_TYPE_DOUBLE
+            | ColumnType::MYSQL_TYPE_JSON
+            | ColumnType::MYSQL_TYPE_GEOMETRY
+            | ColumnType::MYSQL_TYPE_VECTOR
+    ) {
+        return false;
+    }
+    let string_or_blob = matches!(
+        column_type,
+        ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+            | ColumnType::MYSQL_TYPE_VARCHAR
+            | ColumnType::MYSQL_TYPE_BLOB
+            | ColumnType::MYSQL_TYPE_TINY_BLOB
+            | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+            | ColumnType::MYSQL_TYPE_LONG_BLOB
+    );
+    !(string_or_blob && character_set == 63)
+}
+
+/// Row identity: primary key, else the first usable unique index, else every
+/// column that compares safely. If no column qualifies the table stays
+/// read-only instead of risking an UPDATE with no usable WHERE.
+fn choose_identity(
+    primary: &[String],
+    unique_keys: &[Vec<String>],
+    columns: &[(String, bool)],
+) -> Result<Vec<String>, String> {
+    let usable = |key: &[String]| {
+        !key.is_empty()
+            && key.iter().all(|name| {
+                columns
+                    .iter()
+                    .find(|(col, _)| col == name)
+                    .is_some_and(|(_, safe)| *safe)
+            })
+    };
+    if usable(primary) {
+        return Ok(primary.to_vec());
+    }
+    for key in unique_keys {
+        if usable(key) {
+            return Ok(key.clone());
+        }
+    }
+    let safe: Vec<String> = columns
+        .iter()
+        .filter(|(_, safe)| *safe)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if !safe.is_empty() {
+        return Ok(safe);
+    }
+    Err("la tabla no tiene PK ni clave única y todas sus columnas son binarias, float o JSON: no se puede identificar la fila".into())
+}
+
 fn value_param(value: Option<&str>) -> Value {
     match value {
         Some(text) => Value::Bytes(text.as_bytes().to_vec()),
@@ -282,8 +409,24 @@ fn value_param(value: Option<&str>) -> Value {
     }
 }
 
-/// UPDATE for one cell; identity columns compare with `<=>` so NULLs match
-/// (tables without PK use every column, updating identical duplicate rows).
+/// Later writes to the same row in a batch must use the values left by
+/// earlier successful writes; otherwise all-columns identities would send a
+/// stale WHERE and match zero rows.
+fn apply_prior_changes(
+    identity: &mut [(String, Option<String>)],
+    changes: &[(String, Option<String>)],
+) {
+    for (column, value) in changes {
+        for (name, current) in identity.iter_mut() {
+            if name == column {
+                *current = value.clone();
+            }
+        }
+    }
+}
+
+/// UPDATE for one cell; every identity column compares with `<=>` so NULLs
+/// match; update_cell enforces that exactly one row matched (transaction).
 fn update_statement(
     database: &str,
     table: &str,
@@ -318,19 +461,35 @@ fn update_cell(
     for (_, original) in pk {
         params.push(value_param(original.as_deref()));
     }
-    conn.exec_drop(sql.as_str(), Params::Positional(params))
+    conn.exec_drop("START TRANSACTION", ())
         .map_err(|e| e.to_string())?;
-    if conn.affected_rows() == 0 {
-        return Err("la fila ya no coincide (0 filas actualizadas)".into());
+    if let Err(e) = conn.exec_drop(sql.as_str(), Params::Positional(params)) {
+        let _ = conn.exec_drop("ROLLBACK", ());
+        return Err(e.to_string());
     }
+    // CLIENT_FOUND_ROWS makes affected_rows() report matched rows rather than
+    // only changed ones, so any ambiguity (more than one row matching the
+    // identity) is caught and rolled back instead of silently mass-updating.
+    let matched = conn.affected_rows();
+    if matched != 1 {
+        let _ = conn.exec_drop("ROLLBACK", ());
+        return Err(if matched == 0 {
+            "la fila ya no coincide con los valores originales (0 filas); recarga la tabla"
+                .to_string()
+        } else {
+            format!(
+                "la identidad de la fila coincide con {matched} filas; no se actualizó nada (define una PK o clave única)"
+            )
+        });
+    }
+    conn.exec_drop("COMMIT", ()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
     let started = Instant::now();
-    // Read-only detection is advisory: a metadata failure never blocks the
-    // table from opening, it only disables in-place editing.
-    let editable: Result<Vec<String>, String> = Ok(table_pk(conn, &spec.database, &spec.table));
+    let primary = table_pk(conn, &spec.database, &spec.table);
+    let unique_keys = unique_key_candidates(conn, &spec.database, &spec.table);
     let built = build_query(spec);
     let params = Params::Positional(built.params.iter().cloned().map(Value::from).collect());
     let mut result = conn
@@ -338,16 +497,20 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
         .map_err(|e| e.to_string())?;
     let mut metadata: Vec<(String, bool)> = Vec::new();
     let mut types: Vec<ColumnType> = Vec::new();
+    let mut identity_columns: Vec<(String, bool)> = Vec::new();
     {
         let cols = result.columns();
         for col in cols.as_ref() {
-            metadata.push((
-                col.name_str().into_owned(),
-                is_numeric_type(col.column_type()),
+            let name = col.name_str().into_owned();
+            metadata.push((name.clone(), is_numeric_type(col.column_type())));
+            identity_columns.push((
+                name,
+                is_safe_identity_column(col.column_type(), col.character_set()),
             ));
             types.push(col.column_type());
         }
     }
+    let editable = choose_identity(&primary, &unique_keys, &identity_columns);
     let mut builder = DataSetBuilder::new(metadata);
     let mut buf = String::new();
     for row in result.by_ref() {
@@ -477,6 +640,68 @@ mod tests {
         assert_eq!(data.cell(1, 0), CellRef::Data(b"1"));
         assert_eq!(data.cell(2, 0), CellRef::Data(b"260"));
         assert_eq!(data.cell(3, 0), CellRef::Null);
+    }
+
+    #[test]
+    fn identity_prefers_pk_then_non_null_unique_then_safe_columns() {
+        let cols = vec![
+            ("id".to_string(), true),
+            ("code".to_string(), true),
+            ("amount".to_string(), false),
+            ("payload".to_string(), false),
+            ("name".to_string(), true),
+        ];
+        assert_eq!(
+            choose_identity(&["id".to_string()], &[vec!["code".to_string()]], &cols).unwrap(),
+            vec!["id".to_string()]
+        );
+        assert_eq!(
+            choose_identity(&[], &[vec!["code".to_string()]], &cols).unwrap(),
+            vec!["code".to_string()]
+        );
+        assert_eq!(
+            choose_identity(&[], &[], &cols).unwrap(),
+            vec!["id".to_string(), "code".to_string(), "name".to_string()]
+        );
+    }
+
+    #[test]
+    fn identity_skips_unsafe_keys_and_refuses_when_nothing_is_safe() {
+        let cols = vec![("bin".to_string(), false), ("f".to_string(), false)];
+        assert!(choose_identity(&["bin".to_string()], &[vec!["f".to_string()]], &cols).is_err());
+        let cols = vec![("bin".to_string(), false), ("code".to_string(), true)];
+        assert_eq!(
+            choose_identity(&["bin".to_string()], &[], &cols).unwrap(),
+            vec!["code".to_string()]
+        );
+    }
+
+    #[test]
+    fn identity_safety_by_type_and_binary_charset() {
+        assert!(is_safe_identity_column(ColumnType::MYSQL_TYPE_LONGLONG, 63));
+        assert!(is_safe_identity_column(ColumnType::MYSQL_TYPE_VARCHAR, 45));
+        assert!(is_safe_identity_column(ColumnType::MYSQL_TYPE_BLOB, 45));
+        assert!(!is_safe_identity_column(ColumnType::MYSQL_TYPE_VARCHAR, 63));
+        assert!(!is_safe_identity_column(ColumnType::MYSQL_TYPE_BLOB, 63));
+        assert!(!is_safe_identity_column(ColumnType::MYSQL_TYPE_FLOAT, 63));
+        assert!(!is_safe_identity_column(ColumnType::MYSQL_TYPE_JSON, 63));
+    }
+
+    #[test]
+    fn prior_changes_rewrite_identity_for_same_row_updates() {
+        let mut identity = vec![
+            ("id".to_string(), Some("1".to_string())),
+            ("name".to_string(), Some("old".to_string())),
+        ];
+        apply_prior_changes(
+            &mut identity,
+            &[
+                ("name".to_string(), Some("new".to_string())),
+                ("other".to_string(), None),
+            ],
+        );
+        assert_eq!(identity[0].1.as_deref(), Some("1"));
+        assert_eq!(identity[1].1.as_deref(), Some("new"));
     }
 
     #[test]
