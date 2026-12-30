@@ -32,7 +32,6 @@ struct Item {
     id: u16,
     data: Vec<u8>,
     id_dir: usize,
-    lang_dir: usize,
     data_entry: usize,
     payload: usize,
 }
@@ -93,8 +92,8 @@ fn resource_object(ico: &[u8]) -> Vec<u8> {
         .collect();
     let raw_groups = [(3u16, icon_resources), (14u16, vec![(1u16, group)])];
 
-    // Layout: root dir, per-type dirs, per-id dirs, language dirs, data
-    // entries, then aligned payloads.
+    // Layout: root dir, per-type dirs, per-id language dirs (entries point
+    // straight at data entries), then aligned payloads.
     let mut cursor = 16 + 8 * raw_groups.len();
     let mut layout_groups: Vec<Group> = Vec::new();
     for (ty, items_data) in raw_groups {
@@ -104,15 +103,12 @@ fn resource_object(ico: &[u8]) -> Vec<u8> {
         for (id, data) in items_data {
             let id_dir = cursor;
             cursor += 24;
-            let lang_dir = cursor;
-            cursor += 24;
             let data_entry = cursor;
             cursor += 16;
             items.push(Item {
                 id,
                 data,
                 id_dir,
-                lang_dir,
                 data_entry,
                 payload: 0,
             });
@@ -147,14 +143,7 @@ fn resource_object(ico: &[u8]) -> Vec<u8> {
                 0x8000_0000 | item.id_dir as u32,
             );
             write_dir(&mut rsrc, item.id_dir, 1);
-            write_entry(
-                &mut rsrc,
-                item.id_dir + 16,
-                0x0409,
-                0x8000_0000 | item.lang_dir as u32,
-            );
-            write_dir(&mut rsrc, item.lang_dir, 1);
-            write_entry(&mut rsrc, item.lang_dir + 16, 0x0409, item.data_entry as u32);
+            write_entry(&mut rsrc, item.id_dir + 16, 0x0409, item.data_entry as u32);
             rsrc[item.payload..item.payload + item.data.len()].copy_from_slice(&item.data);
             w32(&mut rsrc, item.data_entry, item.payload as u32);
             w32(&mut rsrc, item.data_entry + 4, item.data.len() as u32);
