@@ -1,6 +1,7 @@
 //! Main window: connection tree, editor tabs + virtualized grid,
 //! bottom query builder strip and status bar.
 
+use crate::brand;
 use crate::db;
 use crate::perf::PerfLog;
 use crate::secrets;
@@ -13,7 +14,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Galley, Layout, Painter, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use gestor_core::{
+use crane_core::{
     CellRef, ColumnData, ConnectionConfig, DataSet, DriverKind, Filter, Join, Operator, QuerySpec,
     SortDir, build_query, split_values,
 };
@@ -476,6 +477,7 @@ pub struct App {
     active_tab: Option<u64>,
     next_tab_id: u64,
     conn_icons: ConnIcons,
+    brand_icon: egui::TextureHandle,
     /// Table-name filter typed in the sidebar's bottom input.
     table_filter: String,
     /// Databases whose table listing the filter already requested (keeps it
@@ -507,6 +509,7 @@ impl App {
         let mut passwords = secrets::load();
         passwords.retain(|id, _| connections.iter().any(|c| c.id == *id));
         let conn_icons = ConnIcons::load(&ctx);
+        let brand_icon = brand::texture(&ctx);
         Self {
             ctx,
             want_fullscreen_toggle: false,
@@ -532,6 +535,7 @@ impl App {
             active_tab: None,
             next_tab_id: 1,
             conn_icons,
+            brand_icon,
             table_filter: String::new(),
             filter_requested: HashSet::new(),
             qb: BuilderUi::new(),
@@ -993,21 +997,19 @@ impl App {
                         ui.allocate_exact_size(Vec2::new(left_w, 30.0), Sense::click_and_drag());
                     let painter = ui.painter();
                     let mark = Rect::from_min_size(
-                        Pos2::new(bar.left() + 9.0, bar.center().y - 8.0),
-                        Vec2::splat(16.0),
+                        Pos2::new(bar.left() + 8.0, bar.center().y - 9.0),
+                        Vec2::splat(18.0),
                     );
-                    painter.rect_filled(mark, CornerRadius::same(3), p.accent);
-                    painter.text(
-                        mark.center(),
-                        Align2::CENTER_CENTER,
-                        "G",
-                        bold_font(10.0),
+                    painter.image(
+                        self.brand_icon.id(),
+                        mark,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
                     painter.text(
                         Pos2::new(mark.right() + 7.0, bar.center().y),
                         Align2::LEFT_CENTER,
-                        "Gestor DB",
+                        brand::NAME,
                         bold_font(11.5),
                         p.text,
                     );
@@ -1046,7 +1048,7 @@ impl App {
                     ui.label(RichText::new(&self.status).size(11.0).color(p.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(concat!("Gestor DB ", env!("CARGO_PKG_VERSION")))
+                            RichText::new(concat!("Crane ", env!("CARGO_PKG_VERSION")))
                                 .size(11.0)
                                 .color(p.muted),
                         );
@@ -6151,10 +6153,10 @@ mod grid_range_tests {
 #[cfg(test)]
 mod million_row_bench {
     use super::*;
-    use gestor_core::DataSetBuilder;
+    use crane_core::DataSetBuilder;
     use std::time::Instant;
 
-    /// Run with: cargo test -p gestor-app million_row_bench -- --ignored --nocapture
+    /// Run with: cargo test -p crane-app million_row_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn million_rows_scroll_frame_time() {
@@ -6266,7 +6268,7 @@ mod million_row_bench {
 #[cfg(test)]
 mod pinned_gutter_tests {
     use super::*;
-    use gestor_core::DataSetBuilder;
+    use crane_core::DataSetBuilder;
 
     fn sample_tab(rows: usize) -> TableTab {
         let cols = 12usize;
@@ -6878,7 +6880,7 @@ mod pinned_gutter_tests {
 #[cfg(test)]
 mod tab_strip_gap_test {
     use super::*;
-    use gestor_core::DataSetBuilder;
+    use crane_core::DataSetBuilder;
 
     #[test]
     fn grid_header_starts_right_below_the_tab_strip() {
@@ -6953,12 +6955,13 @@ mod tab_strip_gap_test {
 #[cfg(test)]
 mod full_frame_bench {
     use super::*;
-    use gestor_core::DataSetBuilder;
+    use crane_core::DataSetBuilder;
     use std::time::Instant;
 
     fn make_app(ctx: egui::Context, tab: TableTab) -> App {
         let (event_tx, event_rx) = channel();
         let conn_icons = ConnIcons::load(&ctx);
+        let brand_icon = brand::texture(&ctx);
         App {
             ctx,
             want_fullscreen_toggle: false,
@@ -6984,6 +6987,7 @@ mod full_frame_bench {
             active_tab: Some(1),
             next_tab_id: 2,
             conn_icons,
+            brand_icon,
             table_filter: String::new(),
             filter_requested: HashSet::new(),
             qb: BuilderUi::new(),

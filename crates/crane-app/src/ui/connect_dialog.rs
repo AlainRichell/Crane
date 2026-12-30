@@ -3,7 +3,7 @@
 
 use crate::theme::{bold_font, font, palette};
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Stroke, TextEdit, Vec2};
-use gestor_core::ConnectionConfig;
+use crane_core::ConnectionConfig;
 
 pub enum ConnectAction {
     StayOpen,

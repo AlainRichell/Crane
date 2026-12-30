@@ -10,6 +10,7 @@
 //! tiny GDI updates just like DBeaver.
 
 use crate::app::App;
+use crate::brand;
 use crate::perf::{self, PerfLog};
 use crate::soft::SoftRenderer;
 use eframe::egui;
@@ -372,7 +373,8 @@ fn prim_sig(prim: &egui::ClippedPrimitive) -> PrimSig {
 impl Shell {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<Active, String> {
         let attrs: WindowAttributes = Window::default_attributes()
-            .with_title("Gestor DB")
+            .with_title(brand::NAME)
+            .with_window_icon(brand::window_icon())
             .with_inner_size(LogicalSize::new(1180.0, 740.0))
             .with_min_inner_size(LogicalSize::new(960.0, 600.0));
         let window = event_loop
@@ -421,7 +423,8 @@ impl Shell {
 
         perf::install_profiling();
         let header = format!(
-            "Gestor DB {} | cpu rasterizer + GDI dirty-rect present",
+            "{} {} | cpu rasterizer + GDI dirty-rect present",
+            brand::NAME,
             env!("CARGO_PKG_VERSION")
         );
         let perf = PerfLog::start(&header);

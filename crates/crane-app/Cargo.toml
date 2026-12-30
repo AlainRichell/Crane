@@ -1,20 +1,21 @@
 [package]
-name = "gestor-app"
+name = "crane-app"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "gestor-db"
+name = "crane"
 path = "src/main.rs"
 
 [dependencies]
-gestor-core = { path = "../gestor-core" }
+crane-core = { path = "../crane-core" }
 # eframe is kept only for its `egui` re-export; the window shell is ours
 # (runtime.rs: winit + CPU rasterizer into a GDI DIB, no GPU present path).
 eframe = { version = "0.37", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["ico"] }
 mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
 serde_json = { workspace = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }

@@ -1,4 +1,4 @@
-//! Core model for Gestor DB: engines (drivers), saved connections, columnar
+//! Core model for Crane: engines (drivers), saved connections, columnar
 //! result data, query builder and SQL helpers.
 //!
 //! This crate must not depend on any windowing, graphics or font crate: it is

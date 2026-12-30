@@ -1,15 +1,15 @@
 //! Saved connection passwords. Each password is encrypted with Windows DPAPI
 //! (bound to the current Windows user, never stored in plain text) and kept as
-//! a hex blob in `%APPDATA%\GestorDB\secrets.json`, keyed by connection id.
+//! a hex blob in `%APPDATA%\Crane\secrets.json`, keyed by connection id.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 fn secrets_file() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("GestorDB").join("secrets.json"));
+        return Some(PathBuf::from(appdata).join("Crane").join("secrets.json"));
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/gestor-db/secrets.json"))
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/crane/secrets.json"))
 }
 
 /// Passwords that can be decrypted for this Windows user. Entries that fail to

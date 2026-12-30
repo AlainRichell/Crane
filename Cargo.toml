@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/gestor-core", "crates/gestor-app"]
+members = ["crates/crane-core", "crates/crane-app"]
 
 [workspace.package]
-version = "0.11.8"
+version = "0.12.0"
 edition = "2024"
 
 [workspace.dependencies]

@@ -2,7 +2,7 @@
 //! `Conn`; the UI sends commands over a channel and never blocks on the network.
 
 use eframe::egui;
-use gestor_core::{
+use crane_core::{
     ConnectionConfig, DataSet, DataSetBuilder, DriverKind, QuerySpec, build_query,
 };
 use mysql::consts::{CapabilityFlags, ColumnType};
@@ -622,7 +622,7 @@ fn is_numeric_type(column_type: ColumnType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gestor_core::CellRef;
+    use crane_core::CellRef;
 
     #[test]
     fn bit_values_render_as_unsigned_decimal() {

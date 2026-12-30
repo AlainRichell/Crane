@@ -4,7 +4,7 @@
 
 use crate::theme::{font, palette};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Stroke, TextEdit, Ui, Vec2};
-use gestor_core::{ConnectionConfig, DriverKind};
+use crane_core::{ConnectionConfig, DriverKind};
 
 const LABEL_W: f32 = 118.0;
 const ROW_W: f32 = 430.0;

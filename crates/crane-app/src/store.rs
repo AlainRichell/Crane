@@ -1,18 +1,18 @@
-//! Saved connections on disk: `%APPDATA%\GestorDB\connections.json`.
+//! Saved connections on disk: `%APPDATA%\Crane\connections.json`.
 
-use gestor_core::ConnectionConfig;
+use crane_core::ConnectionConfig;
 use std::path::PathBuf;
 
 fn store_file() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return Some(
             PathBuf::from(appdata)
-                .join("GestorDB")
+                .join("Crane")
                 .join("connections.json"),
         );
     }
     std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".config/gestor-db/connections.json"))
+        .map(|home| PathBuf::from(home).join(".config/crane/connections.json"))
 }
 
 /// Returns the saved list plus an optional warning for the status bar. A missing

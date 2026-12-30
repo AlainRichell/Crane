@@ -364,6 +364,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "crane-app"
+version = "0.12.0"
+dependencies = [
+ "crane-core",
+ "eframe",
+ "egui-winit",
+ "image",
+ "mysql",
+ "profiling",
+ "raw-window-handle",
+ "serde_json",
+ "tracing",
+ "windows-sys 0.61.2",
+ "winit",
+]
+
+[[package]]
+name = "crane-core"
+version = "0.12.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -770,30 +795,6 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
-]
-
-[[package]]
-name = "gestor-app"
-version = "0.11.8"
-dependencies = [
- "eframe",
- "egui-winit",
- "gestor-core",
- "mysql",
- "profiling",
- "raw-window-handle",
- "serde_json",
- "tracing",
- "windows-sys 0.61.2",
- "winit",
-]
-
-[[package]]
-name = "gestor-core"
-version = "0.11.8"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]

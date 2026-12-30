@@ -1,5 +1,5 @@
 [package]
-name = "gestor-core"
+name = "crane-core"
 version.workspace = true
 edition.workspace = true
 

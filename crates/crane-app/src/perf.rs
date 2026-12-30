@@ -1,7 +1,7 @@
 //! Frame-time diagnostics for the real window. The headless benches only measure
 //! CPU paint; these counters record the actual UI time, eframe's total frame CPU
 //! time and the wall gap between frames, one summary line per second, in
-//! `%APPDATA%\GestorDB\perf.log` (truncated on every start).
+//! `%APPDATA%\Crane\perf.log` (truncated on every start).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -258,7 +258,7 @@ impl PerfLog {
     }
 }
 
-/// Append a diagnostic line to `%APPDATA%\GestorDB\crash.log`. Release builds
+/// Append a diagnostic line to `%APPDATA%\Crane\crash.log`. Release builds
 /// are `windows_subsystem = "windows"`, so stderr is invisible: startup errors
 /// and panics must land in a file to be debugged.
 pub fn diag(message: &str) {
@@ -281,7 +281,7 @@ pub fn reset_diag() {
 
 fn log_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("GestorDB");
+        return PathBuf::from(appdata).join("Crane");
     }
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/gestor-db")
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/crane")
 }
