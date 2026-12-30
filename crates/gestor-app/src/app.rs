@@ -2449,7 +2449,7 @@ impl App {
                 );
             }
 
-            if close.clicked() {
+            if close.clicked() || resp.middle_clicked() || close.middle_clicked() {
                 closed = Some(tab.id);
             } else if resp.clicked() {
                 clicked = Some(tab.id);
@@ -7673,6 +7673,51 @@ mod full_frame_bench {
         assert_eq!(snap(&app), vec![(0, 0), (0, 0)]);
     }
 
+    #[test]
+    fn middle_click_on_tab_closes_it() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(2, 2));
+        let mut second = make_tab(2, 2);
+        second.id = 2;
+        second.table = "tabla_2".into();
+        app.tabs.push(second);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| app.tab_strip(ui));
+            });
+        };
+        let pos = Pos2::new(30.0, 14.0);
+        run(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+        run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.tabs.len(), 2);
+        run(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.tabs.len(), 1, "middle click closes the tab under the pointer");
+        assert_eq!(app.tabs[0].id, 2);
+    }
     #[test]
     fn no_pk_table_commits_using_every_column_as_identity() {
         let ctx = egui::Context::default();
