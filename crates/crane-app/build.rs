@@ -1,4 +1,4 @@
-//! Embeds `assets/CraneIcon.ico` as the Windows PE icon resource (Explorer
+//! Embeds `assets/Icon.ico` as the Windows PE icon resource (Explorer
 //! file icon). The GNU toolchain has no windres here, so the ICO is converted
 //! to a minimal COFF object with a `.rsrc` section and linked into the exe.
 
@@ -189,12 +189,12 @@ fn resource_object(ico: &[u8]) -> Vec<u8> {
 }
 
 fn main() {
-    let icon_path = PathBuf::from("assets/CraneIcon.ico");
+    let icon_path = PathBuf::from("assets/Icon.ico");
     println!("cargo:rerun-if-changed={}", icon_path.display());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let ico = fs::read(&icon_path).expect("read CraneIcon.ico");
+    let ico = fs::read(&icon_path).expect("read Icon.ico");
     let obj = resource_object(&ico);
     let out_path = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("crane_icon.obj");
     fs::write(&out_path, obj).expect("write crane_icon.obj");

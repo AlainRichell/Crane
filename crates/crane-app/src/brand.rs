@@ -3,7 +3,7 @@
 use eframe::egui;
 
 pub const NAME: &str = "Crane";
-const ICON: &[u8] = include_bytes!("../assets/CraneIcon.ico");
+const ICON: &[u8] = include_bytes!("../assets/Icon.ico");
 
 fn icon_rgba() -> image::RgbaImage {
     image::load_from_memory_with_format(ICON, image::ImageFormat::Ico)
