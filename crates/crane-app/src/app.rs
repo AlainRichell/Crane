@@ -27,7 +27,7 @@ const GRID_HEADER_H: f32 = 27.0;
 const GRID_ROWNUM_W: f32 = 46.0;
 const PREVIEW_LIMIT: u32 = 200;
 /// Load the next page when fewer than this many rows remain below the view.
-const PREFETCH_ROWS: usize = 10;
+const PREFETCH_ROWS: usize = 30;
 const CELL_CACHE_CAP: usize = 8192;
 const WIDTH_SAMPLE_ROWS: usize = 200;
 const MIN_COL_WIDTH: f32 = 36.0;
@@ -2599,6 +2599,7 @@ impl App {
                         let session = self.sessions.get(&conn_id).copied().unwrap_or(0);
                         if let Some(tx) = self.workers.get(&conn_id) {
                             tab.loading_more = true;
+                            self.status = format!("Cargando más filas de «{}»…", tab.table);
                             let _ = tx.send(db::Command::LoadTable {
                                 session,
                                 tab_id,
@@ -7945,6 +7946,49 @@ mod full_frame_bench {
             "appending keeps the selection"
         );
         assert!(app.status.contains("250 filas (fin)"), "{}", app.status);
+    }
+
+    #[test]
+    fn wheel_scroll_reaching_bottom_triggers_append_request() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(200, 4));
+        app.tabs[0].has_more = true;
+        app.tabs[0].pending = false;
+        let (tx, rx) = channel();
+        app.workers.insert(1, tx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        let pointer = Pos2::new(700.0, 400.0);
+        run(&ctx, &mut app, vec![egui::Event::PointerMoved(pointer)]);
+        run(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, -100.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(app.tabs[0].scroll.y > 0.0);
+        match rx.try_recv() {
+            Ok(db::Command::LoadTable { spec, append, .. }) => {
+                assert!(append);
+                assert_eq!(spec.offset, 200);
+            }
+            other => panic!("expected LoadTable append, got {:?}", other.is_ok()),
+        }
     }
 
     #[test]
