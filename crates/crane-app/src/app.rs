@@ -28,6 +28,11 @@ const GRID_ROWNUM_W: f32 = 46.0;
 const PREVIEW_LIMIT: u32 = 200;
 /// Load the next page when fewer than this many rows remain below the view.
 const PREFETCH_ROWS: usize = 30;
+/// Drag-selection auto-scroll speeds (points/second), accelerated by the
+/// distance the pointer is outside the grid (capped).
+const DRAG_SCROLL_MIN: f32 = 240.0;
+const DRAG_SCROLL_GAIN: f32 = 18.0;
+const DRAG_SCROLL_MAX: f32 = 3000.0;
 const CELL_CACHE_CAP: usize = 8192;
 const WIDTH_SAMPLE_ROWS: usize = 200;
 const MIN_COL_WIDTH: f32 = 36.0;
@@ -341,6 +346,11 @@ struct GridCache {
     /// Pointer press started on the header (selecting/sorting/resizing); the
     /// body drag handler ignores it so a header click keeps its selection.
     header_press: bool,
+    /// Body drag selection is active (auto-scroll while outside the grid).
+    dragging_select: bool,
+    /// Fractional vertical auto-scroll carried between frames (scrolling is
+    /// rounded to whole rows each frame).
+    drag_scroll_y: f32,
 }
 
 impl GridCache {
@@ -361,6 +371,8 @@ impl GridCache {
             pinned_count: 0,
             reorder: None,
             header_press: false,
+            dragging_select: false,
+            drag_scroll_y: 0.0,
         }
     }
 
@@ -373,6 +385,8 @@ impl GridCache {
         self.resize = None;
         self.reorder = None;
         self.header_press = false;
+        self.dragging_select = false;
+        self.drag_scroll_y = 0.0;
     }
 }
 
@@ -4254,6 +4268,32 @@ fn loaded_status(table: &str, rows: usize, has_more: bool) -> String {
     format!("«{table}» · {} filas {suffix}", format_count(rows))
 }
 
+/// Scroll delta for a drag-selection pointer outside the visible grid body.
+/// `top` is the first body row (below the header); outside distance accelerates
+/// both axes independently.
+fn drag_auto_scroll_delta(
+    pointer: Pos2,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    dt: f32,
+) -> Vec2 {
+    let speed = |outside: f32| (DRAG_SCROLL_MIN + outside * DRAG_SCROLL_GAIN).min(DRAG_SCROLL_MAX);
+    let mut delta = Vec2::ZERO;
+    if pointer.y < top {
+        delta.y = -speed(top - pointer.y) * dt;
+    } else if pointer.y > bottom {
+        delta.y = speed(pointer.y - bottom) * dt;
+    }
+    if pointer.x < left {
+        delta.x = -speed(left - pointer.x) * dt;
+    } else if pointer.x > right {
+        delta.x = speed(pointer.x - right) * dt;
+    }
+    delta
+}
+
 /// Whether the viewport is close enough to the loaded rows' end to fetch the
 /// next page.
 fn is_near_end(scroll_y: f32, view_h: f32, row_count: usize, prefetch: usize) -> bool {
@@ -4938,6 +4978,36 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
         (content_size.x - grid_rect.width()).max(0.0),
         (content_size.y - grid_rect.height()).max(0.0),
     );
+    let pointer_primary_down = ui.input(|i| i.pointer.primary_down());
+    if !pointer_primary_down {
+        grid.dragging_select = false;
+        grid.drag_scroll_y = 0.0;
+    }
+    let scroll_before_drag = *scroll;
+    let mut auto_scrolling = false;
+    if grid.dragging_select && pointer_primary_down {
+        if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            let delta = drag_auto_scroll_delta(
+                pos,
+                grid_rect.top() + GRID_HEADER_H,
+                grid_rect.bottom(),
+                grid_rect.left(),
+                grid_rect.right(),
+                dt,
+            );
+            if delta != Vec2::ZERO {
+                auto_scrolling = true;
+                scroll.x += delta.x;
+                grid.drag_scroll_y += delta.y;
+                let rows = (grid.drag_scroll_y / GRID_ROW_H).trunc() * GRID_ROW_H;
+                if rows != 0.0 {
+                    scroll.y += rows;
+                    grid.drag_scroll_y -= rows;
+                }
+            }
+        }
+    }
     if ui.rect_contains_pointer(grid_rect) {
         let wheel = grid_wheel_delta(ui, grid_rect.height());
         if wheel != Vec2::ZERO {
@@ -4951,6 +5021,9 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     }
     scroll.x = scroll.x.clamp(0.0, max_offset.x);
     scroll.y = ((scroll.y / GRID_ROW_H).round() * GRID_ROW_H).clamp(0.0, max_offset.y);
+    if auto_scrolling && *scroll != scroll_before_drag {
+        ui.ctx().request_repaint();
+    }
 
     let arrow = if edit.is_none()
         && multi_edit.is_none()
@@ -4958,38 +5031,57 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
         && selection.is_some()
         && !ui.ctx().egui_wants_keyboard_input()
     {
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+        let shifted = if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft)) {
             Some((0isize, -1isize))
-        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight)) {
             Some((0isize, 1isize))
-        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp)) {
             Some((-1isize, 0isize))
-        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown)) {
             Some((1isize, 0isize))
         } else {
             None
-        }
+        };
+        let plain = if shifted.is_none() {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                Some((0isize, -1isize))
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                Some((0isize, 1isize))
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                Some((-1isize, 0isize))
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                Some((1isize, 0isize))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        shifted
+            .map(|(dr, dc)| (dr, dc, true))
+            .or_else(|| plain.map(|(dr, dc)| (dr, dc, false)))
     } else {
         None
     };
-    if let Some((dr, dc)) = arrow
+    if let Some((dr, dc, extend)) = arrow
         && row_count > 0
         && !grid.vis_order.is_empty()
     {
         let ppp = ui.pixels_per_point();
         match *selection {
             Some(Selection::Cells {
+                anchor_row,
+                anchor_col,
                 focus_row,
                 focus_col,
-                ..
             }) => {
                 let nr = (focus_row as isize + dr)
                     .clamp(0, (row_count - 1) as isize) as usize;
                 let nc = (focus_col as isize + dc)
                     .clamp(0, (grid.vis_order.len() - 1) as isize) as usize;
                 *selection = Some(Selection::Cells {
-                    anchor_row: nr,
-                    anchor_col: nc,
+                    anchor_row: if extend { anchor_row } else { nr },
+                    anchor_col: if extend { anchor_col } else { nc },
                     focus_row: nr,
                     focus_col: nc,
                 });
@@ -5004,11 +5096,11 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                     ppp,
                 );
             }
-            Some(Selection::Rows { focus, .. }) if dr != 0 => {
+            Some(Selection::Rows { anchor, focus }) if dr != 0 => {
                 let nr = (focus as isize + dr)
                     .clamp(0, (row_count - 1) as isize) as usize;
                 *selection = Some(Selection::Rows {
-                    anchor: nr,
+                    anchor: if extend { anchor } else { nr },
                     focus: nr,
                 });
                 selection_changed = true;
@@ -5266,6 +5358,8 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
                 if response.is_pointer_button_down_on() && primary_down {
                     if primary_pressed {
                         if !in_header {
+                            grid.dragging_select = true;
+                            grid.drag_scroll_y = 0.0;
                             if let Some(pos) = response.interact_pointer_pos() {
                                 let shift = ui.input(|i| i.modifiers.shift);
                                 *selection = clicked_selection(*selection, shift, hit(grid, pos));
@@ -6678,6 +6772,157 @@ mod pinned_gutter_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn shift_arrows_extend_selection_from_existing_anchor_and_scroll() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(60);
+        tab.grid_focus = true;
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 0,
+            focus_col: 0,
+        });
+        let key = |k: egui::Key, m: egui::Modifiers| {
+            vec![egui::Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: m,
+            }]
+        };
+        let shift = egui::Modifiers::SHIFT;
+        let none = egui::Modifiers::NONE;
+        let _ = run_frame(&ctx, &mut tab, key(egui::Key::ArrowRight, shift));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 0,
+                focus_col: 1,
+            })
+        );
+        let _ = run_frame(&ctx, &mut tab, key(egui::Key::ArrowDown, shift));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 1,
+                focus_col: 1,
+            })
+        );
+        // An existing multi-cell selection keeps its original anchor.
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 2,
+            anchor_col: 2,
+            focus_row: 2,
+            focus_col: 2,
+        });
+        for _ in 0..25 {
+            let _ = run_frame(&ctx, &mut tab, key(egui::Key::ArrowDown, shift));
+        }
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 2,
+                anchor_col: 2,
+                focus_row: 27,
+                focus_col: 2,
+            })
+        );
+        assert!(tab.scroll.y > 0.0, "shift navigation scrolls the viewport");
+        // Plain arrow moves and collapses the selection.
+        let _ = run_frame(&ctx, &mut tab, key(egui::Key::ArrowRight, none));
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 27,
+                anchor_col: 3,
+                focus_row: 27,
+                focus_col: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn drag_auto_scroll_delta_accelerates_outside_edges() {
+        let dt = 0.05;
+        let near = drag_auto_scroll_delta(Pos2::new(300.0, 410.0), 27.0, 400.0, 0.0, 600.0, dt);
+        let far = drag_auto_scroll_delta(Pos2::new(300.0, 480.0), 27.0, 400.0, 0.0, 600.0, dt);
+        assert!(near.y > 0.0);
+        assert!(far.y > near.y, "farther outside scrolls faster");
+        let up = drag_auto_scroll_delta(Pos2::new(300.0, 5.0), 27.0, 400.0, 0.0, 600.0, dt);
+        assert!(up.y < 0.0);
+        let left = drag_auto_scroll_delta(Pos2::new(-30.0, 200.0), 27.0, 400.0, 0.0, 600.0, dt);
+        assert!(left.x < 0.0);
+        let right = drag_auto_scroll_delta(Pos2::new(650.0, 200.0), 27.0, 400.0, 0.0, 600.0, dt);
+        assert!(right.x > 0.0);
+        let inside = drag_auto_scroll_delta(Pos2::new(300.0, 200.0), 27.0, 400.0, 0.0, 600.0, dt);
+        assert_eq!(inside, Vec2::ZERO);
+    }
+
+    #[test]
+    fn drag_selection_outside_bottom_autoscrolls_and_extends() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(80);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let run = |tab: &mut TableTab, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = paint_grid(ui, tab);
+                });
+            });
+            out.textures_delta.clear();
+        };
+        let press = Pos2::new(100.0, 300.0);
+        run(&mut tab, 1.0, vec![egui::Event::PointerMoved(press)]);
+        run(
+            &mut tab,
+            1.01,
+            vec![
+                egui::Event::PointerMoved(press),
+                egui::Event::PointerButton {
+                    pos: press,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let row_at_press = match tab.selection {
+            Some(Selection::Cells { focus_row, .. }) => focus_row,
+            other => panic!("expected cell selection, got {other:?}"),
+        };
+        let outside = Pos2::new(100.0, 440.0);
+        for i in 1..=24 {
+            run(
+                &mut tab,
+                1.01 + i as f64 * 0.016,
+                vec![egui::Event::PointerMoved(outside)],
+            );
+        }
+        assert!(tab.scroll.y > 0.0, "dragging below the grid scrolls down");
+        let focus_row = match tab.selection {
+            Some(Selection::Cells { focus_row, .. }) => focus_row,
+            other => panic!("expected cell selection, got {other:?}"),
+        };
+        assert!(
+            focus_row > row_at_press,
+            "selection should extend while auto-scrolling ({row_at_press} -> {focus_row})"
+        );
     }
 
     #[test]
