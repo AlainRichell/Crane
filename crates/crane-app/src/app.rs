@@ -4956,7 +4956,6 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
     let row_count = data.row_count();
     let table_w = GRID_ROWNUM_W + grid.col_offsets.last().copied().unwrap_or(0.0);
     let total_w = table_w.max(ui.available_width());
-    let empty_note_h = if row_count == 0 { 48.0 } else { 0.0 };
     let grid_rect = ui.available_rect_before_wrap();
     // Pad the content bottom so the maximum scroll offset is a whole number of
     // rows: vertical scrolling moves by whole rows only and never leaves a row
@@ -4968,7 +4967,7 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
         0.0
     };
     // shortcut: egui scroll offset is f32; ~1M rows (24M px) still scrolls row-accurately, switch to an own virtual scrollbar beyond that
-    let total_h = GRID_HEADER_H + row_count as f32 * GRID_ROW_H + empty_note_h + row_pad;
+    let total_h = (GRID_HEADER_H + row_count as f32 * GRID_ROW_H + row_pad).max(grid_rect.height());
     let interact_id = ui.scope_id().with(("grid-interact", id));
     let mut selection_changed = false;
 
@@ -5911,8 +5910,8 @@ fn paint_grid_content(
     let body_top = GRID_HEADER_H;
     let body_screen_top = origin.y + body_top;
     let body_h = row_count as f32 * GRID_ROW_H;
-    let vis_body_top = body_screen_top.max(clip.top());
-    let vis_body_bottom = (body_screen_top + body_h).min(clip.bottom());
+    let body_line_top = body_screen_top.max(clip.top());
+    let body_line_bottom = clip.bottom();
     let width_v = |v: usize| widths[vis_order[v]];
     let x_v = |v: usize| -> f32 {
         if v < pinned_count {
@@ -5948,8 +5947,8 @@ fn paint_grid_content(
     let sel_cells = selection.and_then(|s| s.cell_range());
     let whole_rows = matches!(selection, Some(Selection::Rows { .. }));
 
-    // Column separators for the visible body.
-    if vis_body_bottom > vis_body_top {
+    // Column separators span the visible body even below the last real row.
+    if body_line_bottom > body_line_top {
         for &v in &visible_v {
             let x = x_v(v) + width_v(v);
             let target = if v < pinned_count {
@@ -5959,14 +5958,14 @@ fn paint_grid_content(
             };
             target.vline(
                 x - 0.5,
-                vis_body_top..=vis_body_bottom,
+                body_line_top..=body_line_bottom,
                 Stroke::new(1.0, p.border),
             );
         }
         if pinned_count > 0 && pinned_w > 0.0 {
             painter.vline(
                 pane_left - 0.5,
-                vis_body_top..=vis_body_bottom,
+                body_line_top..=body_line_bottom,
                 Stroke::new(1.0, p.border_strong),
             );
         }
@@ -6172,21 +6171,24 @@ fn paint_grid_content(
             Stroke::new(1.0, p.border),
         );
     }
+    // Empty filler rows below the real data: horizontal divisions only, no
+    // row numbers and no interaction.
+    let mut empty_y = body_screen_top + row_count as f32 * GRID_ROW_H;
+    while empty_y < clip.bottom() {
+        let line_y = empty_y + GRID_ROW_H - 0.5;
+        let stroke = Stroke::new(1.0, p.border);
+        scroll_painter.hline(scroll_clip.left()..=scroll_clip.right(), line_y, stroke);
+        if pinned_count > 0 {
+            pinned_painter.hline(pinned_right..=pane_left, line_y, stroke);
+        }
+        painter.hline(gutter_left..=pinned_right, line_y, stroke);
+        empty_y += GRID_ROW_H;
+    }
     painter.vline(
         pinned_right - 0.5,
-        vis_body_top..=vis_body_bottom,
+        body_line_top..=body_line_bottom,
         Stroke::new(1.0, p.border_strong),
     );
-
-    if row_count == 0 {
-        painter.text(
-            Pos2::new(pinned_right + 16.0, body_screen_top + 24.0),
-            Align2::LEFT_CENTER,
-            "Sin filas",
-            font(12.0),
-            p.muted,
-        );
-    }
 
     // Sticky header painted last so rows scroll underneath it.
     let header_top = header_y.min(clip.top());
@@ -6922,6 +6924,59 @@ mod pinned_gutter_tests {
         assert!(
             focus_row > row_at_press,
             "selection should extend while auto-scrolling ({row_at_press} -> {focus_row})"
+        );
+    }
+
+    fn horizontal_border_lines(out: &egui::FullOutput) -> usize {
+        out.shapes
+            .iter()
+            .filter(|cs| {
+                matches!(
+                    &cs.shape,
+                    egui::Shape::LineSegment { points, .. }
+                        if (points[0].y - points[1].y).abs() < 0.01
+                            && (points[1].x - points[0].x).abs() > 20.0
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn empty_table_paints_grid_instead_of_sin_filas_note() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(0);
+        let out = run_frame(&ctx, &mut tab, vec![]);
+        let texts = text_positions(&out, &["Sin filas", "col0", "col1"]);
+        assert!(
+            !texts.iter().any(|(s, _, _)| s == "Sin filas"),
+            "empty grid must not paint the Sin filas note"
+        );
+        assert!(
+            texts.iter().any(|(s, _, _)| s == "col0"),
+            "column headers must still be painted"
+        );
+        assert!(
+            horizontal_border_lines(&out) >= 5,
+            "empty grid should still paint filler row divisions"
+        );
+    }
+
+    #[test]
+    fn few_rows_keep_filler_row_lines_without_numbers_below() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut tab = sample_tab(3);
+        let out = run_frame(&ctx, &mut tab, vec![]);
+        let texts = text_positions(&out, &["1", "2", "3", "4"]);
+        assert!(texts.iter().any(|(s, _, _)| s == "3"));
+        assert!(
+            !texts.iter().any(|(s, _, _)| s == "4"),
+            "row numbers stop at the last real row"
+        );
+        assert!(
+            horizontal_border_lines(&out) >= 8,
+            "filler row divisions continue below the last real row"
         );
     }
 
