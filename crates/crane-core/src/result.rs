@@ -113,6 +113,39 @@ impl DataSet {
         column.set_cell(row, value);
         true
     }
+
+    /// Appends another page with the same columns; false (no changes) when
+    /// the column layout differs.
+    pub fn append(&mut self, other: DataSet) -> bool {
+        if other.columns.len() != self.columns.len()
+            || other
+                .columns
+                .iter()
+                .zip(&self.columns)
+                .any(|(src, dst)| src.name != dst.name || src.numeric != dst.numeric)
+        {
+            return false;
+        }
+        let base_row = self.row_count;
+        for (dst, src) in self.columns.iter_mut().zip(other.columns.into_iter()) {
+            for r in 0..src.row_count() {
+                match src.cell(r) {
+                    CellRef::Null => {
+                        let row = base_row + r;
+                        let word = row / 64;
+                        if dst.nulls.len() <= word {
+                            dst.nulls.resize(word + 1, 0);
+                        }
+                        dst.nulls[word] |= 1u64 << (row % 64);
+                    }
+                    CellRef::Data(bytes) => dst.bytes.extend_from_slice(bytes),
+                }
+                dst.offsets.push(dst.bytes.len() as u32);
+            }
+        }
+        self.row_count += other.row_count;
+        true
+    }
 }
 
 /// Appends rows column by column. Every column must receive exactly one push
@@ -257,5 +290,47 @@ mod tests {
         assert_eq!(data.cell(0, 0), CellRef::Null);
         assert_eq!(data.cell(1, 0), CellRef::Data(b"x"));
         assert_eq!(data.cell(129, 0), CellRef::Null);
+    }
+    #[test]
+    fn append_concatenates_rows_and_preserves_nulls() {
+        let mut first = DataSetBuilder::new(vec![
+            ("id".to_string(), true),
+            ("name".to_string(), false),
+        ]);
+        first.push_text(0, "1");
+        first.push_null(1);
+        first.end_row();
+        let mut data = first.finish();
+        let mut second = DataSetBuilder::new(vec![
+            ("id".to_string(), true),
+            ("name".to_string(), false),
+        ]);
+        second.push_text(0, "2");
+        second.push_text(1, "Ana");
+        second.end_row();
+        second.push_null(0);
+        second.push_text(1, "Luis");
+        second.end_row();
+        assert!(data.append(second.finish()));
+        assert_eq!(data.row_count(), 3);
+        assert_eq!(data.cell(0, 0), CellRef::Data(b"1"));
+        assert_eq!(data.cell(0, 1), CellRef::Null);
+        assert_eq!(data.cell(1, 0), CellRef::Data(b"2"));
+        assert_eq!(data.cell(1, 1), CellRef::Data(b"Ana"));
+        assert_eq!(data.cell(2, 0), CellRef::Null);
+        assert_eq!(data.cell(2, 1), CellRef::Data(b"Luis"));
+    }
+
+    #[test]
+    fn append_rejects_mismatched_columns_without_changing_rows() {
+        let mut first = DataSetBuilder::new(vec![("id".to_string(), true)]);
+        first.push_text(0, "1");
+        first.end_row();
+        let mut data = first.finish();
+        let mut other = DataSetBuilder::new(vec![("other".to_string(), true)]);
+        other.push_text(0, "2");
+        other.end_row();
+        assert!(!data.append(other.finish()));
+        assert_eq!(data.row_count(), 1);
     }
 }

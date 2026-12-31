@@ -36,6 +36,7 @@ pub struct TableData {
     /// NOT NULL unique index, else the comparable columns) or the reason
     /// editing is unavailable.
     pub editable: Result<Vec<String>, String>,
+    pub has_more: bool,
 }
 
 pub enum Command {
@@ -52,6 +53,8 @@ pub enum Command {
         session: u64,
         tab_id: u64,
         spec: QuerySpec,
+        /// True when appending the next page to the already loaded rows.
+        append: bool,
     },
     UpdateCell {
         session: u64,
@@ -84,7 +87,11 @@ pub enum EventKind {
     ConnectFailed { message: String, auth_failed: bool },
     Tables { database: String, tables: Vec<TableInfo> },
     TablesFailed { database: String, message: String },
-    TableData { tab_id: u64, result: Result<TableData, String> },
+    TableData {
+        tab_id: u64,
+        append: bool,
+        result: Result<TableData, String>,
+    },
     CellUpdated {
         tab_id: u64,
         row: usize,
@@ -155,12 +162,21 @@ fn worker(conn_id: u64, rx: Receiver<Command>, events: Sender<Event>, ctx: egui:
                     message: "Sin conexión activa.".into(),
                 },
             },
-            Command::LoadTable { tab_id, spec, .. } => {
+            Command::LoadTable {
+                tab_id,
+                spec,
+                append,
+                ..
+            } => {
                 let result = match conn.as_mut() {
                     Some(c) => load_table(c, &spec),
                     None => Err("Sin conexión activa.".into()),
                 };
-                EventKind::TableData { tab_id, result }
+                EventKind::TableData {
+                    tab_id,
+                    append,
+                    result,
+                }
             }
             Command::UpdateCell {
                 tab_id,
@@ -490,7 +506,11 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
     let started = Instant::now();
     let primary = table_pk(conn, &spec.database, &spec.table);
     let unique_keys = unique_key_candidates(conn, &spec.database, &spec.table);
-    let built = build_query(spec);
+    // Ask for one extra row to know whether another page exists without COUNT.
+    let page_size = spec.limit.max(1) as usize;
+    let mut probe = spec.clone();
+    probe.limit = spec.limit.max(1).saturating_add(1);
+    let built = build_query(&probe);
     let params = Params::Positional(built.params.iter().cloned().map(Value::from).collect());
     let mut result = conn
         .exec_iter(built.sql.as_str(), params)
@@ -513,7 +533,13 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
     let editable = choose_identity(&primary, &unique_keys, &identity_columns);
     let mut builder = DataSetBuilder::new(metadata);
     let mut buf = String::new();
+    let mut rows_read = 0usize;
+    let mut has_more = false;
     for row in result.by_ref() {
+        if rows_read >= page_size {
+            has_more = true;
+            break;
+        }
         let row = row.map_err(|e| e.to_string())?;
         for (column, value) in row.unwrap().iter().enumerate() {
             if types[column] == ColumnType::MYSQL_TYPE_BIT {
@@ -523,11 +549,13 @@ fn load_table(conn: &mut Conn, spec: &QuerySpec) -> Result<TableData, String> {
             }
         }
         builder.end_row();
+        rows_read += 1;
     }
     Ok(TableData {
         data: builder.finish(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         editable,
+        has_more,
     })
 }
 

@@ -26,6 +26,8 @@ const GRID_ROW_H: f32 = 24.0;
 const GRID_HEADER_H: f32 = 27.0;
 const GRID_ROWNUM_W: f32 = 46.0;
 const PREVIEW_LIMIT: u32 = 200;
+/// Load the next page when fewer than this many rows remain below the view.
+const PREFETCH_ROWS: usize = 10;
 const CELL_CACHE_CAP: usize = 8192;
 const WIDTH_SAMPLE_ROWS: usize = 200;
 const MIN_COL_WIDTH: f32 = 36.0;
@@ -304,6 +306,7 @@ impl BuilderState {
             filters,
             order_by,
             limit,
+            offset: 0,
         })
     }
 }
@@ -397,6 +400,12 @@ struct TableTab {
     /// reason.
     editable: Result<Vec<String>, String>,
     pending_update: bool,
+    /// Applied query (filters, order and page size) used for next pages.
+    query: QuerySpec,
+    /// The server may have more rows beyond the loaded ones.
+    has_more: bool,
+    /// A next-page request is in flight.
+    loading_more: bool,
 }
 
 /// In-place cell editor bound to one grid cell.
@@ -445,6 +454,7 @@ struct GridOutcome {
     apply_query: bool,
     cell_update: Option<CellUpdate>,
     batch_update: Option<Vec<CellUpdate>>,
+    load_more: bool,
 }
 
 pub struct App {
@@ -627,37 +637,66 @@ impl App {
                 }
                 self.status = format!("No se pudieron listar las tablas de «{database}»: {message}");
             }
-            db::EventKind::TableData { tab_id, result } => {
+            db::EventKind::TableData {
+                tab_id,
+                append,
+                result,
+            } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.pending = false;
-                    match result {
-                        Ok(table) => {
-                            let rows = table.data.row_count();
-                            let summary = format!(
-                                "«{}» · {} filas · {} ms",
-                                tab.table,
-                                format_count(rows),
-                                table.elapsed_ms
-                            );
-                            tab.data = Some(table.data);
-                            tab.editable = table.editable;
-                            tab.grid.reset();
-                            tab.selection = None;
-                            tab.scroll = Vec2::ZERO;
-                            tab.edit = None;
-                            tab.multi_edit = None;
-                            tab.pending_update = false;
-                            tab.grid_focus = false;
-                            tab.state = TabState::Ready;
-                            self.status = summary;
+                    if append {
+                        if !tab.loading_more {
+                            // Stale page answered after a new query was applied.
+                        } else {
+                        tab.loading_more = false;
+                        match result {
+                            Ok(table) => {
+                                let appended = tab
+                                    .data
+                                    .as_mut()
+                                    .is_some_and(|data| data.append(table.data));
+                                if appended {
+                                    tab.has_more = table.has_more;
+                                    let rows = tab.data.as_ref().map(|d| d.row_count()).unwrap_or(0);
+                                    self.status = loaded_status(&tab.table, rows, tab.has_more);
+                                } else {
+                                    tab.has_more = false;
+                                    self.status = "No se pudieron anexar las filas cargadas.".into();
+                                }
+                            }
+                            Err(message) => {
+                                tab.has_more = false;
+                                self.status =
+                                    format!("No se pudieron cargar más filas: {message}");
+                            }
                         }
-                        Err(message) => {
-                            if tab.data.is_some() {
-                                tab.builder.error = Some(message.clone());
-                                self.status = format!("Error en la consulta: {message}");
-                            } else {
-                                self.status = format!("Error al abrir «{}»: {message}", tab.table);
-                                tab.state = TabState::Error(message);
+                        }
+                    } else {
+                        tab.pending = false;
+                        tab.loading_more = false;
+                        match result {
+                            Ok(table) => {
+                                let rows = table.data.row_count();
+                                tab.data = Some(table.data);
+                                tab.editable = table.editable;
+                                tab.has_more = table.has_more;
+                                tab.grid.reset();
+                                tab.selection = None;
+                                tab.scroll = Vec2::ZERO;
+                                tab.edit = None;
+                                tab.multi_edit = None;
+                                tab.pending_update = false;
+                                tab.grid_focus = false;
+                                tab.state = TabState::Ready;
+                                self.status = loaded_status(&tab.table, rows, tab.has_more);
+                            }
+                            Err(message) => {
+                                if tab.data.is_some() {
+                                    tab.builder.error = Some(message.clone());
+                                    self.status = format!("Error en la consulta: {message}");
+                                } else {
+                                    self.status = format!("Error al abrir «{}»: {message}", tab.table);
+                                    tab.state = TabState::Error(message);
+                                }
                             }
                         }
                     }
@@ -876,6 +915,7 @@ impl App {
             filters: Vec::new(),
             order_by: None,
             limit: PREVIEW_LIMIT,
+            offset: 0,
         };
         self.tabs.push(TableTab {
             id: tab_id,
@@ -893,6 +933,9 @@ impl App {
             multi_edit: None,
             editable: Err("Cargando…".into()),
             pending_update: false,
+            query: spec.clone(),
+            has_more: false,
+            loading_more: false,
             builder: BuilderState::new(),
         });
         self.active_tab = Some(tab_id);
@@ -903,6 +946,7 @@ impl App {
                 session,
                 tab_id,
                 spec,
+                append: false,
             });
         }
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
@@ -950,11 +994,15 @@ impl App {
                 let tab = &mut self.tabs[position];
                 tab.builder.error = None;
                 tab.pending = true;
+                tab.has_more = false;
+                tab.loading_more = false;
+                tab.query = spec.clone();
                 self.status = format!("Ejecutando consulta sobre «{}»…", tab.table);
                 let _ = tx.send(db::Command::LoadTable {
                     session,
                     tab_id,
                     spec,
+                    append: false,
                 });
             }
             Err(message) => {
@@ -2535,6 +2583,34 @@ impl App {
                     } else {
                         tab.pending_update = false;
                         self.status = "La conexión no está activa.".into();
+                    }
+                }
+                if outcome.load_more
+                    && !outcome.apply_query
+                    && tab.has_more
+                    && !tab.loading_more
+                    && !tab.pending
+                    && tab.data.is_some()
+                {
+                    let loaded = tab.data.as_ref().map(|d| d.row_count()).unwrap_or(0);
+                    if loaded <= u32::MAX as usize {
+                        let mut spec = tab.query.clone();
+                        spec.offset = loaded as u32;
+                        let session = self.sessions.get(&conn_id).copied().unwrap_or(0);
+                        if let Some(tx) = self.workers.get(&conn_id) {
+                            tab.loading_more = true;
+                            let _ = tx.send(db::Command::LoadTable {
+                                session,
+                                tab_id,
+                                spec,
+                                append: true,
+                            });
+                        } else {
+                            tab.has_more = false;
+                            self.status = "La conexión no está activa.".into();
+                        }
+                    } else {
+                        tab.has_more = false;
                     }
                 }
                 if tab.pending {
@@ -4170,6 +4246,24 @@ fn commit_cell_edit(
     }))
 }
 
+/// Status text for the loaded rows: "N filas cargadas" while more pages
+/// exist, "N filas (fin)" once the last page was reached.
+fn loaded_status(table: &str, rows: usize, has_more: bool) -> String {
+    let suffix = if has_more { "cargadas" } else { "(fin)" };
+    format!("«{table}» · {} filas {suffix}", format_count(rows))
+}
+
+/// Whether the viewport is close enough to the loaded rows' end to fetch the
+/// next page.
+fn is_near_end(scroll_y: f32, view_h: f32, row_count: usize, prefetch: usize) -> bool {
+    if row_count == 0 {
+        return false;
+    }
+    let view_h = view_h.max(GRID_ROW_H);
+    let last_visible = (((scroll_y + view_h) / GRID_ROW_H).floor() as usize).min(row_count - 1);
+    row_count - (last_visible + 1) <= prefetch
+}
+
 fn selected_cell_coords(
     data: &DataSet,
     grid: &GridCache,
@@ -4722,6 +4816,8 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
         editable,
         pending_update,
         pending,
+        has_more,
+        loading_more,
         ..
     } = tab;
     let id = *id;
@@ -4919,6 +5015,18 @@ fn paint_grid(ui: &mut Ui, tab: &mut TableTab) -> GridOutcome {
             }
             _ => {}
         }
+    }
+
+    if *has_more
+        && !*loading_more
+        && !*pending
+        && !*pending_update
+        && !outcome.apply_query
+        && row_count > 0
+        && (max_offset.y <= 0.0
+            || is_near_end(scroll.y, rows_view_h, row_count, PREFETCH_ROWS))
+    {
+        outcome.load_more = true;
     }
 
     let out = ScrollArea::both()
@@ -6295,6 +6403,16 @@ mod pinned_gutter_tests {
             multi_edit: None,
             editable: Err("Cargando…".into()),
             pending_update: false,
+            query: QuerySpec {
+                database: "db".into(),
+                table: "t".into(),
+                filters: Vec::new(),
+                order_by: None,
+                limit: PREVIEW_LIMIT,
+                offset: 0,
+            },
+            has_more: false,
+            loading_more: false,
             builder: BuilderState::new(),
         }
     }
@@ -6905,6 +7023,16 @@ mod tab_strip_gap_test {
             multi_edit: None,
             editable: Err("Cargando…".into()),
             pending_update: false,
+            query: QuerySpec {
+                database: "db".into(),
+                table: "t".into(),
+                filters: Vec::new(),
+                order_by: None,
+                limit: PREVIEW_LIMIT,
+                offset: 0,
+            },
+            has_more: false,
+            loading_more: false,
             builder: BuilderState::new(),
         };
         let input = egui::RawInput {
@@ -7028,6 +7156,16 @@ mod full_frame_bench {
             multi_edit: None,
             editable: Err("Cargando…".into()),
             pending_update: false,
+            query: QuerySpec {
+                database: "db".into(),
+                table: "t".into(),
+                filters: Vec::new(),
+                order_by: None,
+                limit: PREVIEW_LIMIT,
+                offset: 0,
+            },
+            has_more: false,
+            loading_more: false,
             builder: BuilderState::new(),
         }
     }
@@ -7722,6 +7860,102 @@ mod full_frame_bench {
         assert_eq!(app.tabs.len(), 1, "middle click closes the tab under the pointer");
         assert_eq!(app.tabs[0].id, 2);
     }
+    #[test]
+    fn scrolling_near_end_requests_next_page_and_appends_rows() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(200, 4));
+        {
+            let tab = &mut app.tabs[0];
+            tab.has_more = true;
+            tab.pending = false;
+            tab.scroll.y = 200.0 * GRID_ROW_H;
+            tab.selection = Some(Selection::Cells {
+                anchor_row: 1,
+                anchor_col: 1,
+                focus_row: 1,
+                focus_col: 1,
+            });
+        }
+        let (tx, rx) = channel();
+        app.workers.insert(1, tx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let run = |ctx: &egui::Context, app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, None));
+        };
+        run(&ctx, &mut app);
+        match rx.try_recv() {
+            Ok(db::Command::LoadTable {
+                spec,
+                append,
+                tab_id,
+                ..
+            }) => {
+                assert!(append, "next page is an append request");
+                assert_eq!(tab_id, 1);
+                assert_eq!(spec.offset, 200);
+                assert_eq!(spec.limit, PREVIEW_LIMIT);
+                assert_eq!(spec.database, "db");
+            }
+            _ => panic!("expected LoadTable append command"),
+        }
+        assert!(app.tabs[0].loading_more);
+        let mut page = DataSetBuilder::new(
+            (0..4).map(|c| (format!("columna_{c}"), c % 3 == 0)),
+        );
+        for row in 0..50 {
+            for col in 0..4 {
+                page.push_text(col, &format!("pagina {row}-{col}"));
+            }
+            page.end_row();
+        }
+        app.handle_event(db::Event {
+            conn_id: 1,
+            session: 0,
+            kind: db::EventKind::TableData {
+                tab_id: 1,
+                append: true,
+                result: Ok(db::TableData {
+                    data: page.finish(),
+                    elapsed_ms: 3,
+                    editable: Ok(vec![]),
+                    has_more: false,
+                }),
+            },
+        });
+        let tab = &app.tabs[0];
+        assert_eq!(tab.data.as_ref().unwrap().row_count(), 250);
+        assert!(!tab.has_more);
+        assert!(!tab.loading_more);
+        assert_eq!(
+            tab.data.as_ref().unwrap().cell(249, 0),
+            CellRef::Data(b"pagina 49-0")
+        );
+        assert_eq!(
+            tab.selection,
+            Some(Selection::Cells {
+                anchor_row: 1,
+                anchor_col: 1,
+                focus_row: 1,
+                focus_col: 1,
+            }),
+            "appending keeps the selection"
+        );
+        assert!(app.status.contains("250 filas (fin)"), "{}", app.status);
+    }
+
+    #[test]
+    fn near_end_threshold_detects_bottom_rows() {
+        assert!(!is_near_end(0.0, 300.0, 200, 10));
+        assert!(!is_near_end(0.0, 300.0, 40, 10));
+        assert!(is_near_end(0.0, 300.0, 22, 10)); // 9 rows below the view
+        assert!(is_near_end(200.0 * GRID_ROW_H, 300.0, 200, 10));
+        assert!(!is_near_end(0.0, 300.0, 0, 10));
+    }
+
     #[test]
     fn no_pk_table_commits_using_every_column_as_identity() {
         let ctx = egui::Context::default();

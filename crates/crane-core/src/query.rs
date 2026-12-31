@@ -160,6 +160,7 @@ pub struct QuerySpec {
     pub filters: Vec<Filter>,
     pub order_by: Option<(String, SortDir)>,
     pub limit: u32,
+    pub offset: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -301,7 +302,11 @@ pub fn build_query(spec: &QuerySpec) -> BuiltQuery {
         sql.push_str(&order);
         display.push_str(&order);
     }
-    let limit = format!(" LIMIT {}", spec.limit);
+    let limit = if spec.offset > 0 {
+        format!(" LIMIT {} OFFSET {}", spec.limit, spec.offset)
+    } else {
+        format!(" LIMIT {}", spec.limit)
+    };
     sql.push_str(&limit);
     display.push_str(&limit);
 
@@ -323,6 +328,7 @@ mod tests {
             filters: Vec::new(),
             order_by: None,
             limit: 200,
+            offset: 0,
         }
     }
 
@@ -495,5 +501,17 @@ mod tests {
         let built = build_query(&s);
         assert!(built.sql.contains("`ventas`.`we``ird`"));
         assert!(built.sql.contains("`co``l` >= ?"));
+    }
+    #[test]
+    fn nonzero_offset_adds_limit_offset_clause() {
+        let mut s = spec();
+        s.limit = 50;
+        s.offset = 100;
+        let built = build_query(&s);
+        assert!(built.sql.ends_with(" LIMIT 50 OFFSET 100"), "{}", built.sql);
+        assert!(built.display.ends_with(" LIMIT 50 OFFSET 100"), "{}", built.display);
+        s.offset = 0;
+        let first = build_query(&s);
+        assert!(first.sql.ends_with(" LIMIT 50"), "{}", first.sql);
     }
 }
