@@ -5947,30 +5947,6 @@ fn paint_grid_content(
     let sel_cells = selection.and_then(|s| s.cell_range());
     let whole_rows = matches!(selection, Some(Selection::Rows { .. }));
 
-    // Column separators span the visible body even below the last real row.
-    if body_line_bottom > body_line_top {
-        for &v in &visible_v {
-            let x = x_v(v) + width_v(v);
-            let target = if v < pinned_count {
-                &pinned_painter
-            } else {
-                &scroll_painter
-            };
-            target.vline(
-                x - 0.5,
-                body_line_top..=body_line_bottom,
-                Stroke::new(1.0, p.border),
-            );
-        }
-        if pinned_count > 0 && pinned_w > 0.0 {
-            painter.vline(
-                pane_left - 0.5,
-                body_line_top..=body_line_bottom,
-                Stroke::new(1.0, p.border_strong),
-            );
-        }
-    }
-
     for row_ix in first_row..last_row {
         let y = body_screen_top + row_ix as f32 * GRID_ROW_H;
         let row_touched = sel_rows
@@ -6059,6 +6035,30 @@ fn paint_grid_content(
                 pinned_right..=pane_left,
                 y + GRID_ROW_H - 0.5,
                 Stroke::new(1.0, p.border),
+            );
+        }
+    }
+
+    // Column separators span the visible body even below the last real row.
+    if body_line_bottom > body_line_top {
+        for &v in &visible_v {
+            let x = x_v(v) + width_v(v);
+            let target = if v < pinned_count {
+                &pinned_painter
+            } else {
+                &scroll_painter
+            };
+            target.vline(
+                x - 0.5,
+                body_line_top..=body_line_bottom,
+                Stroke::new(1.0, p.border),
+            );
+        }
+        if pinned_count > 0 && pinned_w > 0.0 {
+            painter.vline(
+                pane_left - 0.5,
+                body_line_top..=body_line_bottom,
+                Stroke::new(1.0, p.border_strong),
             );
         }
     }
@@ -6939,6 +6939,38 @@ mod pinned_gutter_tests {
                 )
             })
             .count()
+    }
+
+    #[test]
+    fn selection_fill_does_not_hide_vertical_grid_lines() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let p = palette();
+        let mut tab = sample_tab(3);
+        tab.selection = Some(Selection::Cells {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 1,
+            focus_col: 1,
+        });
+        let out = run_frame(&ctx, &mut tab, vec![]);
+        let fill_pos = out
+            .shapes
+            .iter()
+            .position(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == p.selected))
+            .expect("selection rect is painted");
+        let vertical_after = out.shapes[fill_pos + 1..].iter().any(|cs| {
+            matches!(
+                &cs.shape,
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() < 0.01
+                        && (points[1].y - points[0].y).abs() > 20.0
+            )
+        });
+        assert!(
+            vertical_after,
+            "vertical column lines must be painted above the selection fill"
+        );
     }
 
     #[test]
