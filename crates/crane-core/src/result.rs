@@ -127,7 +127,14 @@ impl DataSet {
             return false;
         }
         let base_row = self.row_count;
+        let new_rows = base_row + other.row_count;
+        let words = new_rows.div_ceil(64);
         for (dst, src) in self.columns.iter_mut().zip(other.columns.into_iter()) {
+            // Columns without NULLs still need their null bitmap grown so
+            // cell(row) can inspect the new rows.
+            if dst.nulls.len() < words {
+                dst.nulls.resize(words, 0);
+            }
             for r in 0..src.row_count() {
                 match src.cell(r) {
                     CellRef::Null => {
@@ -332,5 +339,23 @@ mod tests {
         other.end_row();
         assert!(!data.append(other.finish()));
         assert_eq!(data.row_count(), 1);
+    }
+    #[test]
+    fn append_grows_null_bitmap_for_rows_past_word_boundary() {
+        let mut first = DataSetBuilder::new(vec![("v".to_string(), false)]);
+        for row in 0..130 {
+            first.push_text(0, &row.to_string());
+            first.end_row();
+        }
+        let mut data = first.finish();
+        let mut second = DataSetBuilder::new(vec![("v".to_string(), false)]);
+        for row in 130..260 {
+            second.push_text(0, &row.to_string());
+            second.end_row();
+        }
+        assert!(data.append(second.finish()));
+        assert_eq!(data.row_count(), 260);
+        assert_eq!(data.cell(259, 0), CellRef::Data(b"259"));
+        assert_eq!(data.cell(256, 0), CellRef::Data(b"256"));
     }
 }

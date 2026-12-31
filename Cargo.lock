@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "crane-app"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "crane-core",
  "eframe",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "crane-core"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "serde",
  "serde_json",
