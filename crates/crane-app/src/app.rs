@@ -3482,38 +3482,25 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
                 qb.cursor = tab.builder.initial_step();
                 qb_open_cursor_popup(tab, qb);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let apply_btn = ui.add(
-                    egui::Button::new(
-                        RichText::new("Aplicar")
-                            .font(font(12.5))
-                            .color(Color32::WHITE),
-                    )
-                    .fill(p.accent)
-                    .stroke(Stroke::new(1.0, p.accent)),
-                );
-                if apply_btn.clicked() {
-                    apply = true;
-                }
-                if ui.add(egui::Button::new("Limpiar")).clicked() {
-                    tab.builder = BuilderState::new();
-                    if qb.focus {
-                        qb.cursor = (0, BuilderStep::Column);
-                        qb_open_cursor_popup(tab, qb);
-                    }
-                }
-                let sql_label = if tab.builder.show_sql {
-                    "Ocultar SQL"
-                } else {
-                    "Ver SQL"
-                };
-                if ui.add(egui::Button::new(sql_label)).clicked() {
-                    tab.builder.show_sql = !tab.builder.show_sql;
-                }
-            });
         });
 
         let mut remove_index: Option<usize> = None;
+        let spacing_x = ui.spacing().item_spacing.x;
+        let button_w = |label: &str| text_width(ui, label, font(12.5)) + 24.0;
+        let limit_label_w = text_width(ui, "Límite", font(11.0));
+        let botonera_w = limit_label_w
+            + 72.0
+            + button_w("Ver SQL")
+            + button_w("Limpiar")
+            + button_w("Aplicar")
+            + 4.0 * spacing_x
+            + 6.0;
+        let add_w = button_w("+ Filtro");
+        let filters_w =
+            (ui.available_width() - add_w - botonera_w - 2.0 * spacing_x).max(260.0);
+        ui.horizontal(|ui| {
+            let filters_resp = ui.vertical(|ui| {
+                ui.set_width(filters_w);
         for index in 0..filter_count {
             let mut open_popup_for: Option<BuilderStep> = None;
             let mut click_value = false;
@@ -3623,11 +3610,14 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
                     Operator::Between | Operator::NotBetween => "mín, máx",
                     _ => "Valor",
                 };
+                let spacing_x = ui.spacing().item_spacing.x;
+                let reserve = 52.0 + 30.0 + 2.0 * spacing_x;
+                let value_w = (ui.available_width() - reserve).max(40.0);
                 let val_resp = ui.add_enabled(
                     val_enabled,
                     egui::TextEdit::singleline(&mut draft.value)
                         .id(val_id)
-                        .desired_width(170.0)
+                        .desired_width(value_w)
                         .hint_text(val_hint)
                         .font(font(12.0)),
                 );
@@ -3682,39 +3672,58 @@ fn builder_controls(ui: &mut Ui, tab: &mut TableTab, qb: &mut BuilderUi) -> bool
             }
             qb.popup = None;
         }
-
-        ui.horizontal(|ui| {
-            if ui.add(egui::Button::new("+ Filtro")).clicked() {
-                qb.focus = true;
-                qb_add_filter(&mut tab.builder, qb);
-                qb_open_cursor_popup(tab, qb);
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Orden").size(11.0).color(p.muted));
-            let order_text = tab.builder.order_column.clone().unwrap_or_else(|| "—".into());
-            egui::ComboBox::from_id_salt("qb_order")
-                .selected_text(order_text)
-                .width(140.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut tab.builder.order_column, None, "—");
-                    for column in &columns {
-                        ui.selectable_value(
-                            &mut tab.builder.order_column,
-                            Some(column.clone()),
-                            column.as_str(),
+            });
+            let band_h = filters_resp.response.rect.height().max(24.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(add_w, band_h),
+                Layout::bottom_up(Align::Center),
+                |ui| {
+                    if ui.add(egui::Button::new("+ Filtro")).clicked() {
+                        qb.focus = true;
+                        qb_add_filter(&mut tab.builder, qb);
+                        qb_open_cursor_popup(tab, qb);
+                    }
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(botonera_w, band_h),
+                Layout::bottom_up(Align::Min),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Límite").size(11.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tab.builder.limit).desired_width(72.0),
                         );
-                    }
-                });
-            egui::ComboBox::from_id_salt("qb_order_dir")
-                .selected_text(tab.builder.order_dir.name())
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    for direction in SortDir::ALL {
-                        ui.selectable_value(&mut tab.builder.order_dir, direction, direction.name());
-                    }
-                });
-            ui.label(RichText::new("Límite").size(11.0).color(p.muted));
-            ui.add(egui::TextEdit::singleline(&mut tab.builder.limit).desired_width(72.0));
+                        let sql_label = if tab.builder.show_sql {
+                            "Ocultar SQL"
+                        } else {
+                            "Ver SQL"
+                        };
+                        if ui.add(egui::Button::new(sql_label)).clicked() {
+                            tab.builder.show_sql = !tab.builder.show_sql;
+                        }
+                        if ui.add(egui::Button::new("Limpiar")).clicked() {
+                            tab.builder = BuilderState::new();
+                            if qb.focus {
+                                qb.cursor = (0, BuilderStep::Column);
+                                qb_open_cursor_popup(tab, qb);
+                            }
+                        }
+                        let apply_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("Aplicar")
+                                    .font(font(12.5))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.accent)
+                            .stroke(Stroke::new(1.0, p.accent)),
+                        );
+                        if apply_btn.clicked() {
+                            apply = true;
+                        }
+                    });
+                },
+            );
         });
 
         if tab.builder.show_sql {
@@ -3768,7 +3777,6 @@ fn builder_disabled_preview(ui: &mut Ui) {
             let mut operator = "=".to_owned();
             let mut value = String::new();
             let mut join = "Y".to_owned();
-            let mut order = String::new();
             let mut limit = "200".to_owned();
             egui::ComboBox::from_id_salt("qb_column")
                 .selected_text("Columna")
@@ -3795,13 +3803,6 @@ fn builder_disabled_preview(ui: &mut Ui) {
                 });
             ui.add(egui::Button::new("×").min_size(Vec2::splat(22.0)));
             ui.add_space(8.0);
-            ui.label(RichText::new("Orden").size(11.0).color(p.muted));
-            egui::ComboBox::from_id_salt("qb_order")
-                .selected_text("—")
-                .width(140.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut order, String::new(), "—");
-                });
             ui.label(RichText::new("Límite").size(11.0).color(p.muted));
             ui.add(egui::TextEdit::singleline(&mut limit).desired_width(72.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7545,6 +7546,67 @@ mod full_frame_bench {
         );
         app.trees.insert(1, tree);
         app
+    }
+
+    #[test]
+    fn builder_layout_uses_bottom_anchored_controls_without_order_selectors() {
+        let ctx = egui::Context::default();
+        let mut app = make_app(ctx.clone(), make_tab(5, 8));
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, None),
+        );
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, None),
+        );
+        let wanted = [
+            "CONSTRUCTOR DE CONSULTA",
+            "Orden",
+            "Límite",
+            "Ver SQL",
+            "Limpiar",
+            "Aplicar",
+            "+ Filtro",
+        ];
+        let mut pos: Vec<(String, f32, f32)> = Vec::new();
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                let s = text.galley.text().to_string();
+                if wanted.contains(&s.as_str()) {
+                    pos.push((s, text.pos.x, text.pos.y));
+                }
+            }
+        }
+        let at = |name: &str| -> (f32, f32) {
+            pos.iter()
+                .find(|(s, _, _)| s == name)
+                .map(|(_, x, y)| (*x, *y))
+                .unwrap_or_else(|| panic!("missing {name}: {pos:?}"))
+        };
+        assert!(!pos.iter().any(|(s, _, _)| s == "Orden"));
+        let (lim_x, lim_y) = at("Límite");
+        let (sql_x, sql_y) = at("Ver SQL");
+        let (clean_x, clean_y) = at("Limpiar");
+        let (apply_x, apply_y) = at("Aplicar");
+        let (add_x, add_y) = at("+ Filtro");
+        assert!(lim_x < sql_x && sql_x < clean_x && clean_x < apply_x);
+        assert!(add_x < lim_x, "+ Filtro sits in the filter container left column");
+        for y in [sql_y, clean_y, apply_y, add_y] {
+            assert!(
+                (y - lim_y).abs() < 3.0,
+                "bottom controls should share the last filter row ({lim_y} vs {y})"
+            );
+        }
+        let (_, head_y) = at("CONSTRUCTOR DE CONSULTA");
+        assert!(lim_y > head_y + 12.0, "buttons moved below the header");
     }
 
     #[test]
