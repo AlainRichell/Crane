@@ -1230,7 +1230,9 @@ impl App {
                         }
                     }
                     TreeRow::Conn(id) => {
-                        if filtering {
+                        if filtering
+                            && matches!(self.conn_state.get(&id), Some(ConnState::Connected))
+                        {
                             let collapsed = self.filter_collapsed_conns.contains(&id);
                             if !collapsed && self.filter_conn_has_matches(id, &needle) {
                                 self.filter_collapsed_conns.insert(id);
@@ -1596,7 +1598,8 @@ impl App {
     /// Enter/click toggle on a connection row: honors the filtered view.
     fn toggle_conn_expanded(&mut self, id: u64) {
         let needle = self.table_filter.trim().to_lowercase();
-        if !needle.is_empty() {
+        let connected = matches!(self.conn_state.get(&id), Some(ConnState::Connected));
+        if !needle.is_empty() && connected {
             if !self.filter_conn_has_matches(id, &needle) {
                 return;
             }
@@ -2086,7 +2089,8 @@ impl App {
                                 .get(&id)
                                 .cloned()
                                 .unwrap_or(ConnState::Idle);
-                            let expanded = if filtering {
+                            let connected = matches!(state, ConnState::Connected);
+                            let expanded = if filtering && connected {
                                 !self.filter_collapsed_conns.contains(&id)
                             } else {
                                 self.expanded_conns.contains(&id)
@@ -8146,6 +8150,50 @@ mod full_frame_bench {
         assert_eq!(snap(&app), vec![(0, 12), (0, 15)]);
         run(&ctx, &mut app, key(egui::Key::ArrowLeft, none));
         assert_eq!(snap(&app), vec![(0, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn table_filter_does_not_auto_expand_or_block_disconnected_connections() {
+        let ctx = egui::Context::default();
+        let mut app = make_app_with_tree(ctx.clone(), 2);
+        app.connections.push(ConnectionConfig {
+            id: 2,
+            name: "Offline".into(),
+            kind: DriverKind::MySql,
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "root".into(),
+            database: String::new(),
+            file_path: String::new(),
+        });
+        app.conn_state.insert(2, ConnState::Idle);
+        app.table_filter = "tabla_".into();
+        app.sync_filter_collapse();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.ui(ui, None));
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("Doble clic para conectar")),
+            "idle connection must stay collapsed under a table filter"
+        );
+        assert!(!app.expanded_conns.contains(&2));
+        // Mouse/Enter toggle still works and stays independent of filter state.
+        app.toggle_conn_expanded(2);
+        assert!(app.expanded_conns.contains(&2));
+        assert!(!app.filter_collapsed_conns.contains(&2));
+        app.toggle_conn_expanded(2);
+        assert!(!app.expanded_conns.contains(&2));
     }
 
     #[test]
